@@ -1,10 +1,10 @@
 {
-  "generated_at_utc": "2026-11-26T00:43:09.084517+00:00",
+  "generated_at_utc": "2026-12-08T23:57:05.240184+00:00",
   "passed": true,
   "repository": {
     "branch": "test-weekly-evidence-trust",
-    "head": "101b21733505455cdf4548e0dcf23e0aec4c9dac",
-    "short_head": "101b217"
+    "head": "48950223b699c91997b0608fb885208885ff4653",
+    "short_head": "4895022"
   },
   "checks": {
     "canonical_files_present": true,
@@ -18,35 +18,35 @@
   "files": {
     "PROJECT_STATUS.md": {
       "exists": true,
-      "bytes": 146955,
+      "bytes": 164083,
       "nonempty": true,
       "branch_present": true,
       "head_present": true,
-      "next_milestone": "**make the waiver move checker's informational observed-production check never present an add \u2192 drop heading, roster-effect text, or provisional faab band that the shared waiver decision does not support, so a player the decision keeps or protects is never shown as the drop in wording that reads like a recommendation \u2014 without changing any waiver decision, ordering, release rule, evidence authority, confidence, faab amount, or transaction behavior.**"
+      "next_milestone": "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
     },
     "PROJECT_STATE.md": {
       "exists": true,
-      "bytes": 147350,
+      "bytes": 164478,
       "nonempty": true,
       "branch_present": true,
       "head_present": true,
-      "next_milestone": "**make the waiver move checker's informational observed-production check never present an add \u2192 drop heading, roster-effect text, or provisional faab band that the shared waiver decision does not support, so a player the decision keeps or protects is never shown as the drop in wording that reads like a recommendation \u2014 without changing any waiver decision, ordering, release rule, evidence authority, confidence, faab amount, or transaction behavior.**"
+      "next_milestone": "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
     },
     "DEVELOPMENT_ROADMAP.md": {
       "exists": true,
-      "bytes": 145933,
+      "bytes": 161676,
       "nonempty": true,
       "branch_present": true,
       "head_present": true,
-      "next_milestone": "**make the waiver move checker's informational observed-production check never present an add \u2192 drop heading, roster-effect text, or provisional faab band that the shared waiver decision does not support, so a player the decision keeps or protects is never shown as the drop in wording that reads like a recommendation \u2014 without changing any waiver decision, ordering, release rule, evidence authority, confidence, faab amount, or transaction behavior.**"
+      "next_milestone": "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
     },
     "NEXT_SESSION_HANDOFF.md": {
       "exists": true,
-      "bytes": 148293,
+      "bytes": 165421,
       "nonempty": true,
       "branch_present": true,
       "head_present": true,
-      "next_milestone": "**make the waiver move checker's informational observed-production check never present an add \u2192 drop heading, roster-effect text, or provisional faab band that the shared waiver decision does not support, so a player the decision keeps or protects is never shown as the drop in wording that reads like a recommendation \u2014 without changing any waiver decision, ordering, release rule, evidence authority, confidence, faab amount, or transaction behavior.**"
+      "next_milestone": "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
     }
   },
   "missing_files": [],
@@ -55,7 +55,7 @@
   "head_mismatches": [],
   "missing_milestones": [],
   "unique_milestones": [
-    "**make the waiver move checker's informational observed-production check never present an add \u2192 drop heading, roster-effect text, or provisional faab band that the shared waiver decision does not support, so a player the decision keeps or protects is never shown as the drop in wording that reads like a recommendation \u2014 without changing any waiver decision, ordering, release rule, evidence authority, confidence, faab amount, or transaction behavior.**"
+    "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
   ],
   "sensitive_findings": []
 }

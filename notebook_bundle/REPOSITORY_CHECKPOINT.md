@@ -1,16 +1,19 @@
 # Repository Checkpoint
 
-Generated: Thu Nov 26 12:43:09 AM UTC 2026
+Generated: Tue Dec  8 11:57:05 PM UTC 2026
 
 ## Branch
 test-weekly-evidence-trust
 
 ## HEAD
-101b21733505455cdf4548e0dcf23e0aec4c9dac
+48950223b699c91997b0608fb885208885ff4653
 
 ## Recent Commits
-101b217 (HEAD -> test-weekly-evidence-trust) fix(waivers): align manager-facing move states
-17252a9 (origin/test-weekly-evidence-trust) chore(continuity): refresh evidence-refresh automation handoff
+4895022 (HEAD -> test-weekly-evidence-trust) feat(waivers): add pre-waiver action center and observed defense matchups
+af51ba5 (origin/test-weekly-evidence-trust) chore(continuity): refresh presentation consistency handoff
+5a5a91d docs(project): record Waivers presentation consistency
+101b217 fix(waivers): align manager-facing move states
+17252a9 chore(continuity): refresh evidence-refresh automation handoff
 f10e95f docs(project): record automated Waivers evidence refresh
 fef6780 feat(waivers): automate market and consensus refresh
 858bd0a chore(continuity): refresh cross-position waiver handoff
@@ -21,9 +24,6 @@ ac5a323 feat(waivers): support roster-safe cross-position releases
 754ed0c feat(waivers): automate opportunity evidence refresh
 1eee4ba chore(continuity): refresh W6 project handoff
 4dab664 docs(project): record W6 role evidence boundary
-4212a92 feat(waivers): add informational role and opportunity evidence
-38cd314 chore(continuity): refresh repository handoff artifacts
-4798bb0 docs(project): reconcile W1-W5 waiver delivery boundary
 
 ## Repository Status
 ## test-weekly-evidence-trust...origin/test-weekly-evidence-trust [ahead 1]
@@ -31,7 +31,8 @@ ac5a323 feat(waivers): support roster-safe cross-position releases
  M DEVELOPMENT_ROADMAP.md
  M PROJECT_STATE.md
  M PROJECT_STATUS.md
- M docs/METRIC_DEFINITIONS.md
+ M docs/CURRENT_DEFECTS.md
+ M docs/DATA_FRESHNESS_POLICY.md
  M docs/NEXT_SESSION_HANDOFF.md
  M docs/PAGE_REQUIREMENTS.md
  M docs/REPOSITORY_CHECKPOINT.md
@@ -44,6 +45,7 @@ ac5a323 feat(waivers): support roster-safe cross-position releases
  M notebook_bundle/CHANGE_REPORT.json
  M notebook_bundle/CHANGE_REPORT.md
  M notebook_bundle/DEVELOPMENT_ROADMAP.md
+ M notebook_bundle/IMPLEMENTATION_INVENTORY.md
  M notebook_bundle/NEXT_SESSION_HANDOFF.md
  M notebook_bundle/PREVIOUS_BUNDLE_MANIFEST.json
  M notebook_bundle/PROJECT_STATE.md
@@ -63,30 +65,32 @@ ac5a323 feat(waivers): support roster-safe cross-position releases
 ?? ux2_team_needs_summary.patch
 
 ## Diff Summary
- .continuity/last_bundle_manifest.json          |  24 +++----
- DEVELOPMENT_ROADMAP.md                         |  43 +++++++++---
- PROJECT_STATE.md                               |  45 +++++++++---
- PROJECT_STATUS.md                              |  45 +++++++++---
- docs/METRIC_DEFINITIONS.md                     |   1 +
- docs/NEXT_SESSION_HANDOFF.md                   |  45 +++++++++---
- docs/PAGE_REQUIREMENTS.md                      |   2 +-
- docs/REPOSITORY_CHECKPOINT.md                  |  43 +++---------
- notebook_bundle.tar.gz                         | Bin 215261 -> 226160 bytes
- notebook_bundle/BUNDLE_MANIFEST.json           |  24 +++----
+ .continuity/last_bundle_manifest.json          |  30 ++++----
+ DEVELOPMENT_ROADMAP.md                         |  59 ++++++++++-----
+ PROJECT_STATE.md                               |  61 +++++++++++-----
+ PROJECT_STATUS.md                              |  61 +++++++++++-----
+ docs/CURRENT_DEFECTS.md                        |  17 +++++
+ docs/DATA_FRESHNESS_POLICY.md                  |  11 ++-
+ docs/NEXT_SESSION_HANDOFF.md                   |  61 +++++++++++-----
+ docs/PAGE_REQUIREMENTS.md                      |   4 +-
+ docs/REPOSITORY_CHECKPOINT.md                  |  45 +++---------
+ notebook_bundle.tar.gz                         | Bin 231020 -> 245135 bytes
+ notebook_bundle/BUNDLE_MANIFEST.json           |  30 ++++----
  notebook_bundle/BUNDLE_VALIDATION.json         |   2 +-
  notebook_bundle/BUNDLE_VALIDATION.md           |   2 +-
  notebook_bundle/CANONICAL_SYNC_VALIDATION.json |  24 +++----
  notebook_bundle/CANONICAL_SYNC_VALIDATION.md   |  14 ++--
- notebook_bundle/CHANGE_REPORT.json             |  50 ++++++-------
- notebook_bundle/CHANGE_REPORT.md               |   2 +-
- notebook_bundle/DEVELOPMENT_ROADMAP.md         |  43 +++++++++---
- notebook_bundle/NEXT_SESSION_HANDOFF.md        |  45 +++++++++---
+ notebook_bundle/CHANGE_REPORT.json             |  66 +++++++++--------
+ notebook_bundle/CHANGE_REPORT.md               |   8 +--
+ notebook_bundle/DEVELOPMENT_ROADMAP.md         |  59 ++++++++++-----
+ notebook_bundle/IMPLEMENTATION_INVENTORY.md    |   2 +
+ notebook_bundle/NEXT_SESSION_HANDOFF.md        |  61 +++++++++++-----
  notebook_bundle/PREVIOUS_BUNDLE_MANIFEST.json  |  24 +++----
- notebook_bundle/PROJECT_STATE.md               |  45 +++++++++---
- notebook_bundle/PROJECT_STATUS.md              |  45 +++++++++---
- notebook_bundle/REPOSITORY_CHECKPOINT.md       |  93 +++++++++++--------------
- notebook_bundle/SESSION_START.json             |  27 +++----
- notebook_bundle/SESSION_START.md               |  54 +++++++-------
- notebook_bundle/TEST_INVENTORY.md              |   2 +-
+ notebook_bundle/PROJECT_STATE.md               |  61 +++++++++++-----
+ notebook_bundle/PROJECT_STATUS.md              |  61 +++++++++++-----
+ notebook_bundle/REPOSITORY_CHECKPOINT.md       |  95 +++++++++++--------------
+ notebook_bundle/SESSION_START.json             |  32 +++++----
+ notebook_bundle/SESSION_START.md               |  62 ++++++++--------
+ notebook_bundle/TEST_INVENTORY.md              |  30 +++++++-
  tests/test_waiver_roster_decision.py           |  10 +++
- 26 files changed, 457 insertions(+), 297 deletions(-)
+ 28 files changed, 615 insertions(+), 377 deletions(-)

@@ -40,6 +40,7 @@ services/defense_matchup_calculation.py
 services/snap_share_reader.py
 services/defense_matchup_publication.py
 services/player_opportunity_publication.py
+services/waiver_playoff_push.py
 services/nflverse_ingestion_validator.py
 services/opportunity_context.py
 services/lineup_evidence.py
@@ -55,6 +56,7 @@ services/sleeper_service.py
 services/model_only_future_probability.py
 services/roster_slots.py
 services/nflverse_player_metadata.py
+services/team_defense_evidence.py
 services/waiver_roster_decision.py
 services/trade_scenarios.py
 services/trade_target_center.py

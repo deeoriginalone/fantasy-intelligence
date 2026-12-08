@@ -122,11 +122,13 @@ tests/test_f3_c2_draft_recommendation_publication.py
 tests/test_team_health_routes.py
 tests/test_model_only_future_probability.py
 tests/test_f2r_c_identity_bridge.py
+tests/test_waiver_playoff_push.py
 tests/test_ux2_team_hardening.py
 tests/test_trade_projection_coverage.py
 tests/test_f3_d1_sleeper_waiver_intelligence.py
 tests/test_batch_c_post_draft_transition.py
 tests/test_snap_share_foundation.py
+tests/test_team_defense_evidence.py
 tests/test_ux1_dashboard_truth_completion.py
 tests/test_player_opportunity_calculation.py
 tests/test_lineup_week_lock_state.py
@@ -150,7 +152,7 @@ platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0
 rootdir: /home/deeoriginalone/fantasy-intelligence
 configfile: pytest.ini
 testpaths: tests
-collected 114 items / 118 errors
+collected 114 items / 120 errors
 
 <Dir fantasy-intelligence>
   <Dir tests>
@@ -1150,6 +1152,16 @@ Traceback:
 tests/test_survivor_status_contract.py:3: in <module>
     from survivor_intelligence import build_status, evidence_freshness_state
 E   ModuleNotFoundError: No module named 'survivor_intelligence'
+_____________ ERROR collecting tests/test_team_defense_evidence.py _____________
+ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_team_defense_evidence.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/lib/python3.14/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_team_defense_evidence.py:10: in <module>
+    import refresh_opportunity_evidence as refresh_module
+E   ModuleNotFoundError: No module named 'refresh_opportunity_evidence'
 ______________ ERROR collecting tests/test_team_health_routes.py _______________
 ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_team_health_routes.py'.
 Hint: make sure your test modules/packages have valid Python names.
@@ -1400,6 +1412,16 @@ Traceback:
 tests/test_waiver_market_evidence.py:9: in <module>
     from services.sleeper_snapshots import read_transaction_history, refresh_transaction_history
 E   ModuleNotFoundError: No module named 'services'
+______________ ERROR collecting tests/test_waiver_playoff_push.py ______________
+ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_waiver_playoff_push.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/lib/python3.14/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_waiver_playoff_push.py:10: in <module>
+    from services.team_codes import CANONICAL_TEAMS
+E   ModuleNotFoundError: No module named 'services'
 _____________ ERROR collecting tests/test_waiver_role_evidence.py ______________
 ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_waiver_role_evidence.py'.
 Hint: make sure your test modules/packages have valid Python names.
@@ -1557,6 +1579,7 @@ ERROR tests/test_survival_calibration.py
 ERROR tests/test_survivor_intelligence.py
 ERROR tests/test_survivor_persistence_contract.py
 ERROR tests/test_survivor_status_contract.py
+ERROR tests/test_team_defense_evidence.py
 ERROR tests/test_team_health_routes.py
 ERROR tests/test_team_health_template.py
 ERROR tests/test_team_opportunity_integration.py
@@ -1582,6 +1605,7 @@ ERROR tests/test_verify_f3_b31_postgres_parity.py
 ERROR tests/test_waiver_availability.py
 ERROR tests/test_waiver_candidate_universe.py
 ERROR tests/test_waiver_market_evidence.py
+ERROR tests/test_waiver_playoff_push.py
 ERROR tests/test_waiver_role_evidence.py
 ERROR tests/test_waiver_roster_decision.py
 ERROR tests/test_week_authority_consolidation.py
@@ -1589,5 +1613,5 @@ ERROR tests/test_weekly_evidence_trust_contract.py
 ERROR tests/test_weekly_lineup_intelligence.py
 ERROR tests/test_yahoo_oauth.py
 ERROR tests/test_yahoo_pickem.py
-!!!!!!!!!!!!!!!!!! Interrupted: 118 errors during collection !!!!!!!!!!!!!!!!!!!
-=================== 114 tests collected, 118 errors in 2.19s ===================
+!!!!!!!!!!!!!!!!!! Interrupted: 120 errors during collection !!!!!!!!!!!!!!!!!!!
+=================== 114 tests collected, 120 errors in 3.94s ===================
