@@ -213,9 +213,11 @@ def test_last_weeks_release_never_ranks_the_new_week_until_the_new_weeks_release
     lagging = run(path, at=tuesday, state=week5)
 
     assert (lagging["status"], lagging["exit_code"], lagging["week"], lagging["scope"]) == ("partial", 2, 5, "2026:regular:5")
-    assert lagging["blockers"] == ["CURRENT_WEEK_RANKS_UNAVAILABLE"] and json.loads(path.read_text())["scope"] == "2026:regular:5"
+    assert lagging["blockers"] == ["CURRENT_WEEK_NOT_YET_PUBLISHED"] and json.loads(path.read_text())["scope"] == "2026:regular:5"
     assert (lagging["current_week"]["freshness_state"], lagging["current_week"]["published_rank_count"]) == ("FRESH", 0)
     assert lagging["current_week"]["rejections"] == {"Ranking belongs to another NFL week": 8}
+    assert lagging["current_week"]["week_coverage"] == {"state": "EARLIER_WEEK_ONLY", "target_week": 5, "source_weeks": {"4": 8},
+                                                        "latest_source_week": 4, "undated_rows": 0}
 
     upstream.release = release(NEW, scrape_date="2026-10-06", kickoff=WEEK5_KICKOFF)
     current = run(path, at=tuesday + timedelta(hours=6), state=week5)

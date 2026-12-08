@@ -8,8 +8,8 @@ import pytest
 from services.team_codes import CANONICAL_TEAMS
 from services.team_needs import league_settings_contract, team_needs_contract
 from services.waiver_roster_decision import (NO_SAFE_DROP_REASON, ROS_UNAVAILABLE_LABEL, build_manager_plan, build_waiver_roster_decision, compare_ros_values,
-                                             player_value_context, priority_by_player, replacement_context, roster_player_status, ros_materiality,
-                                             ros_player_value, selected_player_priority)
+                                             player_value_context, priority_by_player, production_check_release, replacement_context, roster_player_status,
+                                             ros_materiality, ros_player_value, selected_player_priority)
 
 SEASON, WEEK = 2026, 11
 NOW = datetime(2026, 11, 15, 17, 0, tzinfo=timezone.utc)
@@ -234,6 +234,62 @@ def test_pass_requires_a_completed_comparison_and_is_distinct_from_insufficient_
         assert (result["verdict"]["state"], result["verdict"]["save_faab"], result["moves"]) == ("INSUFFICIENT_EVIDENCE", False, [])
     assert no_ranks["verdict"]["reasons"] == ["No fresh current-week consensus ranks are available."]
     assert no_week["blockers"] == ["CURRENT_WEEK_UNVERIFIED"]
+
+
+def rollover_rankings(rest_of_season):
+    """Sleeper has moved to WEEK, but the publisher's fresh scrape still ranks only last week's games."""
+    return {"horizons": {
+        "this_week": {"state": "UNAVAILABLE", "max_age_seconds": 172800, "ranks": {}, "freshness_state": "FRESH", "latest_source_date": "2026-11-15",
+                      "latest_source_age_seconds": 3600, "week_coverage": {"state": "EARLIER_WEEK_ONLY", "target_week": WEEK, "source_weeks": {str(WEEK - 1): 40},
+                                                                         "latest_source_week": WEEK - 1, "undated_rows": 0}},
+        "rest_of_season": {"state": "AVAILABLE", "max_age_seconds": 604800, "ranks": dict(rest_of_season)}}}
+
+
+def test_the_weekly_rollover_gap_is_named_but_grants_no_current_week_authority():
+    roster = [player("wr-start", "WR", "KC", index=0), player("wr-bench", "WR", "BUF", starter=False)]
+    rankings = rollover_rankings({"wr-start": ros("WR", 10), "wr-bench": ros("WR", 30), "wr-free": ros("WR", 40)})
+    result = decide(roster, [candidate("wr-free", "WR", "DEN")], rankings=rankings)
+    verdict = result["verdict"]
+    assert (verdict["state"], verdict["headline"], result["moves"], verdict["save_faab"]) == ("INSUFFICIENT_EVIDENCE", "WAITING FOR WEEK 11 RANKS", [], False)
+    assert verdict["reasons"] == ["Week 11 consensus ranks are not published yet: the source's newest file (scraped 2026-11-15) still ranks Week 10 games. "
+                                  "They are used automatically once the source publishes them."]
+    assert "rest-of-season depth and drop safety were still checked" in verdict["detail"]
+    assert (result["evidence"]["this_week_state"], result["evidence"]["this_week_blocker"]) == ("UNAVAILABLE", "CURRENT_WEEK_NOT_YET_PUBLISHED")
+    assert (result["positions"]["WR"]["status"], result["positions"]["WR"]["reason"]) == ("INSUFFICIENT_EVIDENCE", "Week 11 consensus ranks are not published yet.")
+    assert build_manager_plan(result)["headline"] == "WAITING FOR WEEK 11 RANKS"
+    # A hard safety failure still outranks the rollover explanation.
+    blocked = decide(roster, [candidate("wr-free", "WR", "DEN")], rankings=rankings, pool_allowed=False, pool_blockers=["WAIVER_OWNERSHIP_RETRIEVAL_FAILED"])
+    assert (blocked["verdict"]["state"], blocked["verdict"]["headline"]) == ("BLOCKED", "BLOCKED")
+
+
+def test_a_questionable_starter_lists_the_bench_back_kept_as_his_cover():
+    roster = [player("rb-start", "RB", "KC", index=0, health="QUESTIONABLE"), player("rb-bench", "RB", "BUF", starter=False),
+              player("wr-bench", "WR", "CIN", starter=False)]
+    result = decide(roster, [], slots=("RB",), rest_of_season={"rb-start": ros("RB", 10), "rb-bench": ros("RB", 20), "wr-bench": ros("WR", 30)})
+    assert result["health_watch"] == [{"player_id": "rb-start", "player": "rb-start", "position": "RB", "slot": "RB", "health_state": "QUESTIONABLE", "team": "KC",
+                                       "backups": [{"player_id": "rb-bench", "player": "rb-bench", "position": "RB", "health_state": "HEALTHY"}]}]
+    assert result["ros_value"]["protected"]["rb-bench"] == "Backup for rb-start (Questionable) at RB this week."
+
+
+def test_the_production_check_may_show_a_release_only_for_the_decisions_own_add_and_drop():
+    roster = [player("wr-start", "WR", "KC", index=0), player("wr-bench", "WR", "BUF", starter=False)]
+    selected = {"player_id": "wr-bench", "player": "Bench WR"}
+    released = decide(roster, [candidate("wr-free", "WR", "DEN"), candidate("wr-other", "WR", "LV")],
+                      this_week={"wr-start": rank("WR", 30), "wr-free": rank("WR", 10), "wr-bench": rank("WR", 45), "wr-other": rank("WR", 12)},
+                      rest_of_season={"wr-start": ros("WR", 15), "wr-free": ros("WR", 20), "wr-bench": ros("WR", 60), "wr-other": ros("WR", 25)})
+    move = released["moves"][0]
+    assert (move["decision"], move["add"]["player_id"], move["drop"]["player_id"]) == ("ADD_DROP", "wr-free", "wr-bench")
+    assert production_check_release(released, selected, "wr-free") == {"state": "AUTHORIZED", "priority": 1, "text": "verified by Priority Move #1"}
+    (backup,) = move["fallbacks"]
+    assert (backup["player_id"], backup["claim"]["state"], backup["claim"]["drop"]["player_id"]) == ("wr-other", "ADD_DROP", "wr-bench")
+    assert production_check_release(released, selected, "wr-other") == {"state": "AUTHORIZED", "priority": 1, "text": "verified backup claim for Priority Move #1"}
+    unrelated = production_check_release(released, selected, "wr-unlisted")
+    assert unrelated == {"state": "NOT_AUTHORIZED", "priority": None,
+                         "text": "The waiver decision releases Bench WR only in Priority Move #1 (ADD wr-free), not for this player."}
+    kept = decide(roster, [candidate("wr-free", "WR", "DEN")], rest_of_season={"wr-start": ros("WR", 15), "wr-bench": ros("WR", 20), "wr-free": ros("WR", 60)})
+    status = production_check_release(kept, selected, "wr-free")
+    assert status["state"] == "NOT_AUTHORIZED" and status["text"].startswith("The waiver decision does not release Bench WR (DROP STATUS ")
+    assert kept["moves"] == [] and "ROSTER SPOT" in status["text"]
 
 
 def test_rest_of_season_unavailable_keeps_the_current_week_upgrade_but_never_verifies_a_drop():

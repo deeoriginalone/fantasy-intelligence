@@ -66,6 +66,36 @@ def _expert_range_state(row, ecr):
     return "VALID"
 
 
+def _week_coverage(rows, *, start, week, active):
+    """Which NFL weeks the current-week file's supported rows belong to, by kickoff (the same week window evaluate() applies).
+
+    Diagnostic only: it never accepts or rejects a rank. EARLIER_WEEK_ONLY means the publisher's newest file still ranks a previous
+    week's games, which is the normal gap between Sleeper's week rollover and the publisher's next scrape.
+    """
+    if not active:
+        return {"state": "WEEK_UNVERIFIED", "target_week": None, "source_weeks": {}, "latest_source_week": None, "undated_rows": 0}
+    weeks, undated = Counter(), 0
+    for row in rows:
+        if row.get("page") not in PAGES:
+            continue
+        try:
+            kickoff = datetime.fromtimestamp(float(row["player_game_kickoff_ts"]), timezone.utc)
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            undated += 1
+            continue
+        weeks[(kickoff.date() - start).days // 7 + 1] += 1
+    if week in weeks:
+        state = "TARGET_WEEK"
+    elif weeks and max(weeks) < week:
+        state = "EARLIER_WEEK_ONLY"
+    elif weeks and min(weeks) > week:
+        state = "LATER_WEEK_ONLY"
+    else:
+        state = "OTHER_WEEKS" if weeks else "UNDATED"
+    return {"state": state, "target_week": week, "source_weeks": {str(key): count for key, count in sorted(weeks.items())},
+            "latest_source_week": max(weeks) if weeks else None, "undated_rows": undated}
+
+
 def _fetch(url):
     response = requests.get(url, timeout=30, headers={"User-Agent": "fantasy-intelligence-private-rankings/1.0"})
     response.raise_for_status()
@@ -223,6 +253,9 @@ def evaluate(snapshot, nfl_state, now=None, *, sleeper_catalog=None):
                 diagnostics.append({"player_id": row["player_id"], "reason": "DUPLICATE_RANK_PLAYER_ID", "classification": "PENDING_VERIFICATION", "raw_ecr": row["ecr"], "source_date": row["source_date"]})
         reconciliation = {"input_rows": len(artifact.get("rows") or []), "supported_scope_rows": supported_rows, "published_rows": len(ranks), "review_records": len(diagnostics), "reconciled": supported_rows == len(ranks) + len(diagnostics)}
         result["horizons"][horizon] = {"state": "AVAILABLE" if ranks else "UNAVAILABLE", "ranks": ranks, "rejections": dict(rejected), "diagnostics": diagnostics, "reconciliation": reconciliation, "max_age_seconds": MAX_AGE[horizon], "source_url": artifact.get("url"), "checksum": artifact.get("checksum"), **_source_freshness(source_dates, now, MAX_AGE[horizon])}
+        if horizon == "this_week":
+            result["horizons"][horizon]["week_coverage"] = _week_coverage(artifact.get("rows") or [], start=start if active else None,
+                                                                          week=week if active else None, active=active)
     return result
 
 

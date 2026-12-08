@@ -88,6 +88,7 @@ CROSS_ADD_BASIS_TEXT = {"REQUIRED_SLOT_FILL": "fills a required starting slot th
 DROP_CANDIDATES_CONTRACT_ID = "waiver.drop_candidates.v1"
 MANAGER_PLAN_CONTRACT_ID = "waiver.manager_plan.v1"
 VALUE_BID_UNAVAILABLE = "VALUE-BASED BID UNAVAILABLE"
+CURRENT_WEEK_NOT_YET_PUBLISHED = "CURRENT_WEEK_NOT_YET_PUBLISHED"
 
 
 def normalize_position(value: Any) -> str:
@@ -219,6 +220,7 @@ def ranking_horizon_summary(rankings: Mapping[str, Any] | None, horizon: str, *,
                      else "FRESH" if age <= max_age else "STALE")
     freshness = freshness or "UNAVAILABLE"
     label = "rest-of-season" if horizon == "rest_of_season" else "current-week"
+    coverage = dict(data.get("week_coverage") or {}) if horizon == "this_week" else {}
     if full_ppr is not True:
         state, blocker = "SCORING_UNSUPPORTED", "LEAGUE_NOT_FULL_PPR"
         reason = "League reception scoring is not verified as Full PPR, so PPR consensus ranks cannot be applied."
@@ -230,6 +232,11 @@ def ranking_horizon_summary(rankings: Mapping[str, Any] | None, horizon: str, *,
     elif freshness == "FRESH" and data.get("state") == "AVAILABLE" and ranks:
         state, blocker = "AVAILABLE", None
         reason = f"Fresh {label} consensus published {latest} ({_duration_text(age)} old; limit {_duration_text(max_age)})."
+    elif freshness == "FRESH" and coverage.get("state") == "EARLIER_WEEK_ONLY":
+        # A fresh scrape of last week's file: the publisher has not rolled over to the new NFL week yet. Nothing is wrong with identity.
+        state, blocker = "SOURCE_UNAVAILABLE", CURRENT_WEEK_NOT_YET_PUBLISHED
+        reason = (f"Week {coverage.get('target_week')} consensus ranks are not published yet: the source's newest file (scraped {latest}) "
+                  f"still ranks Week {coverage.get('latest_source_week')} games. They are used automatically once the source publishes them.")
     elif freshness == "FRESH":
         state, blocker, reason = "BLOCKED", "NO_VERIFIED_RANKS", f"The {label} consensus is current, but no rank passed season and identity verification."
     elif ranks:
@@ -257,6 +264,7 @@ def ranking_horizon_summary(rankings: Mapping[str, Any] | None, horizon: str, *,
             "source_date": latest, "age_seconds": age, "max_age_seconds": max_age, "freshness_state": freshness,
             "ranked_count": sum(by_position.values()), "ranked_by_position": by_position, "retrieved_at": rankings.get("last_successful_refresh"),
             "refresh_error": rankings.get("refresh_error"), "version": rankings.get("version"), "identity_failures": identity_failures,
+            "week_coverage": coverage or None,
             "freshness_rule": "Freshness comes only from the upstream scrape date; reading or re-downloading the cache never renews it."}
 
 
@@ -510,13 +518,16 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
     ros_data = dict(horizons.get("rest_of_season") or {})
     full_ppr = settings.get("full_ppr") is True
     ranks_usable = full_ppr and this_week_data.get("state") == "AVAILABLE" and bool(this_week_data.get("ranks"))
+    week_summary = ranking_horizon_summary(rankings, "this_week", full_ppr=full_ppr)
+    not_yet_published = full_ppr and not ranks_usable and week_summary["blocker"] == CURRENT_WEEK_NOT_YET_PUBLISHED
     ros_summary = ranking_horizon_summary(rankings, "rest_of_season", full_ppr=full_ppr)
     ros_available = ros_summary["state"] == "AVAILABLE"
     balance = dict(faab_balance or {})
     result = {
         "contract_id": CONTRACT_ID, "season": season, "week": week, "decision_effect": "RECOMMENDATION_ONLY", "submits_transactions": False,
-        "moves": [], "positions": {}, "hold_positions": [], "insufficient_positions": [], "lineup_notes": [], "blockers": [],
+        "moves": [], "positions": {}, "hold_positions": [], "insufficient_positions": [], "lineup_notes": [], "health_watch": [], "blockers": [],
         "evidence": {"source": CONSENSUS_SOURCE, "week": week, "this_week_state": "AVAILABLE" if ranks_usable else "UNAVAILABLE",
+                     "this_week_blocker": None if ranks_usable else week_summary["blocker"], "this_week_reason": week_summary["reason"],
                      "rest_of_season_state": ros_summary["state"], "scoring": "PPR consensus; league Full PPR" if full_ppr else "League scoring not verified as Full PPR"},
         "rest_of_season": {"state": ros_summary["state"], "label": None if ros_available else ROS_UNAVAILABLE_LABEL,
                            "reason": (f"{ros_summary['reason']} It is used for bench depth and drop safety, never for current-week ordering."
@@ -586,8 +597,11 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
     global_reasons = []
     if not full_ppr:
         global_reasons.append("League reception scoring is not verified as Full PPR, so PPR consensus ranks cannot be applied.")
+    elif not_yet_published:
+        global_reasons.append(week_summary["reason"])
     elif not ranks_usable:
         global_reasons.append("No fresh current-week consensus ranks are available.")
+    unranked_reason = f"Week {week} consensus ranks are not published yet." if not_yet_published else None
 
     needs, lineup_gaps = _slot_needs(settings, active, empty_required_slots)
     bench = [model for model in active if model["is_starter"] is False]
@@ -621,7 +635,7 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
                                            "trigger": need["trigger"], "health_state": cover["health_state"],
                                            "note": f"Start {cover['name']} in the {need['slot']} slot" + (f" for {need['occupant']['name']}" if need.get("occupant") else "")
                                                    + (" (Questionable)" if cover["health_state"] == "QUESTIONABLE" else "") + "; no waiver move is needed."})
-    protections.update(_health_risk_protections(active, bench, protections))
+    protections.update(_health_risk_protections(active, bench, protections, result["health_watch"]))
     for model in active:
         if model["context"]["lock_state"] == "LOCKED":
             protections.setdefault(model["id"], "His game has already kicked off this week, so his roster spot is locked.")
@@ -643,7 +657,8 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
     for position in evaluated_positions:
         if position in position_status:
             continue
-        status, reason, intent, disclosure = _current_week_position(position, active, candidate_models, used_adds, need_occupants, ranks_usable, global_reasons, lineup_gaps, covering)
+        status, reason, intent, disclosure = _current_week_position(position, active, candidate_models, used_adds, need_occupants, ranks_usable, global_reasons, lineup_gaps, covering,
+                                                                    unranked_reason=unranked_reason)
         position_status[position] = (status, reason)
         if intent:
             intents.append(intent)
@@ -849,7 +864,7 @@ def _must_fill_intent(need, candidate_models, used_adds):
     return intent
 
 
-def _current_week_position(position, active, candidate_models, used_adds, need_occupants, ranks_usable, global_reasons, lineup_gaps, covering=()):
+def _current_week_position(position, active, candidate_models, used_adds, need_occupants, ranks_usable, global_reasons, lineup_gaps, covering=(), *, unranked_reason=None):
     starters = [model for model in active if model["is_starter"] is True and model["position"] == position and model["id"] not in need_occupants]
     starters += [model for model in covering if model["position"] == position]
     locked = [model for model in starters if model["context"]["lock_state"] == "LOCKED"]
@@ -867,7 +882,7 @@ def _current_week_position(position, active, candidate_models, used_adds, need_o
                   "best_candidate": _player_view(healthy_ranked[0]) if healthy_ranked else None,
                   "locked_starters": [model["name"] for model in locked], "unranked_starters": [model["name"] for model in unranked_starters]}
     if not ranks_usable:
-        return "INSUFFICIENT_EVIDENCE", global_reasons[0] if global_reasons else "Current-week consensus ranks are unavailable.", None, disclosure
+        return "INSUFFICIENT_EVIDENCE", unranked_reason or (global_reasons[0] if global_reasons else "Current-week consensus ranks are unavailable."), None, disclosure
     if any(position in gap["positions"] for gap in lineup_gaps):
         return "INSUFFICIENT_EVIDENCE", "An unfilled lineup slot for this position could not be verified in your Sleeper lineup.", None, disclosure
     if not starters:
@@ -913,11 +928,12 @@ def _depth_intent(position, active, candidate_models, used_adds, protected):
             "fallbacks": pool[1:4], "materiality": expert_separation(pool[0]["ros_rank"], weakest["ros_rank"])}
 
 
-def _health_risk_protections(active, bench, protections):
+def _health_risk_protections(active, bench, protections, watch=None):
     """Keep a backup for each unlocked starter carrying a Questionable or Doubtful designation.
 
     Ranks are positional, so when the slot accepts several positions the best eligible backup at each position is kept
-    instead of choosing between positions.
+    instead of choosing between positions. When a watch list is supplied, each at-risk starter and the backups kept for him are
+    appended to it (display only; the protections are the same either way).
     """
     held = {}
     starters = sorted((model for model in active if model["is_starter"] is True),
@@ -926,11 +942,18 @@ def _health_risk_protections(active, bench, protections):
         if starter["context"]["lock_state"] == "LOCKED" or not starter["health_fresh"] or starter["health_state"] not in HEALTH_RISK_STATES:
             continue
         slot = str(starter.get("lineup_slot") or starter["position"]).upper()
+        kept = []
         for position in SLOT_POSITIONS.get(slot, (starter["position"],)):
             options = [model for model in bench if model["position"] == position and model["id"] not in protections and model["id"] not in held and _can_cover(model)]
             options.sort(key=lambda model: (model["health_state"] != "HEALTHY", _rank_key(model["week_rank"]), model["name"], model["id"]))
             if options:
                 held[options[0]["id"]] = f"Backup for {starter['name']} ({starter['health_state'].title()}) at {slot} this week."
+                kept.append(options[0])
+        if watch is not None:
+            watch.append({"player_id": starter["id"], "player": starter["name"], "position": starter["position"], "slot": slot,
+                          "health_state": starter["health_state"], "team": starter["context"]["team"],
+                          "backups": [{"player_id": model["id"], "player": model["name"], "position": model["position"], "health_state": model["health_state"]}
+                                      for model in kept]})
     return held
 
 
@@ -1732,6 +1755,14 @@ def _finish(result, state, *, global_reasons):
                        "so saving FAAB is not yet supported.")
     else:
         headline, detail = "INSUFFICIENT EVIDENCE", "The roster comparison could not be completed, so no move or pass can be supported."
+        evidence = result.get("evidence") or {}
+        if not result.get("blockers") and evidence.get("this_week_blocker") == CURRENT_WEEK_NOT_YET_PUBLISHED:
+            week = result.get("week")
+            headline = f"WAITING FOR WEEK {week} RANKS"
+            detail = (f"Week {week} consensus ranks are not published yet, so this week's starts and upgrades cannot be compared; "
+                      + ("rest-of-season depth and drop safety were still checked, and no supported move resulted."
+                         if (result.get("rest_of_season") or {}).get("state") == "AVAILABLE"
+                         else "rest-of-season value is unavailable too, so no move or pass can be supported."))
     result["verdict"] = {
         "state": state, "headline": headline, "detail": detail, "reasons": list(dict.fromkeys(global_reasons or [])),
         "save_faab": full_pass, "save_faab_text": "Save FAAB." if full_pass else None,
@@ -1978,3 +2009,37 @@ def selected_player_priority(decision: Mapping[str, Any] | None, player_id: Any)
             return {"state": "IN_PRIORITY_MOVE", "role": role, "move": plan, "options": options}
     entry = next((item for item in (decision.get("drop_candidates") or {}).get("players") or [] if item.get("player_id") == pid), None)
     return {"state": "NO_PRIORITY_MOVE", "role": None, "move": None, "options": [], "drop_candidate": entry}
+
+
+def production_check_release(decision: Mapping[str, Any] | None, selected_player: Mapping[str, Any] | None, candidate_id: Any) -> dict[str, Any]:
+    """Whether the shared decision itself releases the selected player for this candidate.
+
+    The Move Checker's observed-production check (selected-waiver-comparison.v1) may read ADD <candidate> → DROP <selected> only when an
+    executable Priority Move, or one of its verified backup claims, adds exactly that candidate and drops exactly that player. Otherwise the
+    check stays informational and this restates what the decision says about the selected player. It authorizes no release and no bid.
+    """
+    selected = selected_player or {}
+    sid, cid = str(selected.get("player_id") or ""), str(candidate_id or "")
+    name = selected.get("player") or "the selected player"
+    releases = []
+    for move in (decision or {}).get("moves") or []:
+        priority, drop_id = move.get("priority"), str((move.get("drop") or {}).get("player_id") or "")
+        if move.get("decision") == "ADD_DROP" and drop_id == sid:
+            if str((move.get("add") or {}).get("player_id") or "") == cid:
+                return {"state": "AUTHORIZED", "priority": priority, "text": f"verified by Priority Move #{priority}"}
+            releases.append(f"Priority Move #{priority} (ADD {(move.get('add') or {}).get('player')})")
+        for backup in move.get("fallbacks") or []:
+            claim = backup.get("claim") or {}
+            if (str(backup.get("player_id") or "") == cid and claim.get("state") == "ADD_DROP"
+                    and str((claim.get("drop") or {}).get("player_id") or "") == sid):
+                return {"state": "AUTHORIZED", "priority": priority, "text": f"verified backup claim for Priority Move #{priority}"}
+    if releases:
+        return {"state": "NOT_AUTHORIZED", "priority": None, "text": f"The waiver decision releases {name} only in {', '.join(releases)}, not for this player."}
+    status = roster_player_status(decision, sid)
+    drop_status, spot = status.get("drop_status") or {}, status.get("roster_spot") or {}
+    parts = [f"DROP STATUS {drop_status['label']}" + (f": {drop_status['reason']}" if drop_status.get("reason") else "") if drop_status.get("label") else None,
+             f"ROSTER SPOT {spot['label']}" if spot.get("label") else None]
+    detail = " · ".join(part for part in parts if part)
+    text = (f"The waiver decision does not release {name} ({detail})." if detail
+            else f"The waiver decision has no supported release of {name}.")
+    return {"state": "NOT_AUTHORIZED", "priority": None, "drop_status": drop_status.get("label"), "roster_spot": spot.get("label"), "text": text}

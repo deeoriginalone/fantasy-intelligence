@@ -35,16 +35,18 @@ from services.gsis_identity_crosswalk import attach_opportunity_player_ids
 from services.gsis_identity_crosswalk import resolve_gsis_crosswalk
 from services.dynastyprocess_identity_source import acquire_dynastyprocess_identity_source
 from services.nflverse_player_metadata import acquire_nflverse_player_metadata
-from services.sleeper_service import get_matchups, get_trending_adds, get_trending_drops, get_nfl_state
+from services.sleeper_service import get_matchups, get_trending_adds, get_trending_drops, get_nfl_state, get_winners_bracket
 from services.espn_player_news import news_for_espn_player, read_espn_nfl_news
 from services.dynastyprocess_rankings import read_rankings
 from services.dynastyprocess_rankings import read_cached_rankings, refresh_rankings
 from services.waiver_roster_decision import (FAAB_DISCLOSURE, build_manager_plan, build_waiver_roster_decision, consensus_rank, consensus_rank_row_is_current,
-                                            player_value_context, priority_by_player, ranking_horizon_summary, roster_player_status, ros_player_value,
-                                            selected_player_priority)
+                                            player_value_context, priority_by_player, production_check_release, ranking_horizon_summary, roster_player_status,
+                                            ros_player_value, selected_player_priority)
 from services.waiver_candidate_universe import build_waiver_candidate_universe, candidate_health_group, candidate_universe_funnel, explain_catalog_player, find_catalog_players
 from services.sleeper_snapshots import read_transaction_history
 from services.waiver_market_evidence import build_faab_market_evidence, market_context
+from services.waiver_playoff_push import build_playoff_push, push_candidate_facts
+from services.team_defense_evidence import EVIDENCE_FILE as TEAM_DEFENSE_EVIDENCE_FILE, read_team_defense
 from services.waiver_role_evidence import build_role_index, role_coverage_summary, role_evidence
 
 POSITIONS = ("QB", "RB", "WR", "TE", "K", "DEF")
@@ -1588,14 +1590,17 @@ def production_check_label(comparison, selected_player, shared_priority=None):
     observed edge for the candidate, and an observed edge where the check's own starter-and-coverage rule keeps the selected player. Both read
     KEEP <player>, marked as the current starter when he starts. When a priority move releases him for its own reasons, the label instead says
     what the observed comparison shows: NO PRODUCTION UPGRADE OVER <player>, or PRODUCTION EDGE OVER <player> when the candidate scored more.
-    Every other decision keeps its wording.
+    The check's ADD reads ADD only when the shared decision itself releases him for that candidate (release_authority AUTHORIZED); otherwise it
+    is an informational PRODUCTION EDGE OVER <player>. Every other decision keeps its wording.
     """
     comparison = comparison or {}
     decision = comparison.get("decision")
-    if decision != "HOLD":
-        return decision
     selected_player = selected_player or {}
     name = selected_player.get("player") or "the selected player"
+    if decision == "ADD":
+        return "ADD" if (comparison.get("release_authority") or {}).get("state") == "AUTHORIZED" else f"PRODUCTION EDGE OVER {name}"
+    if decision != "HOLD":
+        return decision
     released = (((shared_priority or {}).get("move") or {}).get("drop") or {}).get("player_id")
     if released and str(released) == str(selected_player.get("player_id") or ""):
         difference = (comparison.get("comparison_summary") or {}).get("difference")
@@ -3272,6 +3277,38 @@ def create_owner_operations_blueprint(
                 move["role"] = waiver_role.get(str(move["add"].get("player_id") or ""))
         # The plan at the top of the page restates the final decision and the descriptive market; it never re-derives a move or a bid.
         waiver_manager_plan = build_manager_plan(waiver_decision, market=waiver_market)
+        # Playoff push (waiver.playoff_push.v1): restates the final decision for this week and the playoffs beside verified league facts.
+        # Sleeper is only read (matchups, provisional bracket); a failed read leaves that fact unavailable and never changes a decision.
+        waiver_playoff_push = None
+        if context.get("mode") == "LIVE":
+            push_league = {}
+            if not current_app.testing:
+                league_id = current_app.config.get("SLEEPER_LEAGUE_ID", "")
+                try:
+                    push_league["matchups"] = get_matchups(league_id, meta.get("week")) if isinstance(meta.get("week"), int) else None
+                except Exception:
+                    push_league["matchups"] = None
+                try:
+                    push_league["bracket"] = get_winners_bracket(league_id)
+                except Exception:
+                    push_league["bracket"] = None
+            push_schedule = waiver_role_reads.get("schedule") if isinstance(waiver_role_reads, dict) and isinstance(waiver_role_reads.get("schedule"), list) else None
+            # Observed team statistics: a read of the file the scheduled nflverse refresh publishes; this page never fetches or writes it.
+            defense_path = current_app.config.get("TEAM_DEFENSE_EVIDENCE_PATH") or (None if current_app.testing else f"{current_app.instance_path}/{TEAM_DEFENSE_EVIDENCE_FILE}")
+            push_defense = None
+            if defense_path:
+                try:
+                    push_defense = read_team_defense(defense_path, season=meta.get("season"), schedule_rows=push_schedule)
+                except Exception:
+                    push_defense = None
+            waiver_playoff_push = build_playoff_push(
+                decision=waiver_decision, league=league_payload, users=(waiver_snapshot or {}).get("users"), rosters=(waiver_snapshot or {}).get("rosters"),
+                matchups=push_league.get("matchups"), bracket=push_league.get("bracket"), season=meta.get("season"), week=meta.get("week"),
+                schedule_rows=push_schedule, roster=[waiver_decision_roster_player(player) for player in wda_roster],
+                candidates=[push_candidate_facts(candidate) for candidate in [*preliminary_suggestions, *questionable_candidates]],
+                roles=waiver_role, catalog=meta.get("sleeper_catalog"), market=waiver_market, rankings=rankings,
+                transaction_history=waiver_market_history if isinstance(waiver_market_history, dict) else None, defense_evidence=push_defense,
+            )
         waiver_priority_by_player = priority_by_player(waiver_decision)
         focus_player_id = (waiver_decision.get("move_checker_focus") or {}).get("player_id")
         selected_player = next((player for player in wda_roster if requested_selected_player_id and player.get("player_id") == str(requested_selected_player_id)), None)
@@ -3388,9 +3425,12 @@ def create_owner_operations_blueprint(
                 if (candidate.get("selected_comparison") or {}).get("decision") in {"ADD", "HOLD", "MONITOR", "PRELIMINARY_RECOMMENDATION"}
                 and (candidate.get("selected_comparison") or {}).get("relevance_class") in {"MEANINGFUL_COMPARISON", "DIRECTIONAL_SIGNAL", "SLOT_FILL"}
             ][:5]
-            # Display label only, added after the order is final; the check's decision values (and their sort order) are unchanged.
+            # Display label only, added after the order is final; the check's decision values (and their sort order) are unchanged. Its ADD
+            # carries the shared decision's release authority, so an informational comparison never reads as an executable claim.
             for candidate in relevant_candidates:
                 if candidate.get("selected_comparison") is not None:
+                    if candidate["selected_comparison"].get("decision") == "ADD":
+                        candidate["selected_comparison"]["release_authority"] = production_check_release(waiver_decision, selected_context, candidate.get("player_id"))
                     candidate["selected_comparison"]["decision_label"] = production_check_label(candidate["selected_comparison"], selected_context, selected_priority)
         screened_reason_counts = {}
         selected_comparison_ids = {candidate.get("player_id") for candidate in selected_comparisons}
@@ -3767,7 +3807,7 @@ def create_owner_operations_blueprint(
                 (details.get("waiver_value") or {}).get("reason")
                 or ("Not ranked because this player is already rostered." if roster_match else outcome.get("message")),
             )
-        return render_template("waivers.html", title="Waiver and FAAB Center", context=context, meta=meta, waiver_decision=waiver_decision, waiver_market=waiver_market, waiver_universe=waiver_universe, waiver_universe_funnel=waiver_universe_funnel, recommendations=recommendations, preliminary_suggestions=preliminary_suggestions, monitor_candidates=monitor_candidates, health_excluded_diagnostics=pool_evidence["health_excluded_diagnostics"], waiver_candidate_outcomes=requested_outcomes, waiver_explain_player=requested_explanation_name, waiver_position_sections=manager_position_sections, waiver_more_available=manager_more_available, waiver_team_needs=team_needs, waiver_opportunity_status=waiver_opportunity_status, needs=needs, vacancies=vacancies, faab_budget=(meta.get("faab_balance") or {}).get("remaining"), faab_balance=meta.get("faab_balance") or {}, ranking_source=rankings, waiver_evidence=pool_evidence, opportunity_view=build_opportunity_view(current_app.config.get("OPPORTUNITY_EVIDENCE")), roster=roster, grades=grades, counts=counts, wda_roster=wda_roster, wda_candidates=client_wda_candidates, waiver_plan=waiver_plan, selected_player=selected_context, selected_focus=selected_focus, selected_result=selected_result, selected_comparisons=selected_comparisons, selected_screened_summary=selected_screened_summary, waiver_role=waiver_role, waiver_role_coverage=waiver_role_coverage, trending_evidence_state=trending_evidence.get("state"), waiver_manager_plan=waiver_manager_plan, selected_priority=selected_priority, waiver_priority_by_player=waiver_priority_by_player)
+        return render_template("waivers.html", title="Waiver and FAAB Center", context=context, meta=meta, waiver_decision=waiver_decision, waiver_market=waiver_market, waiver_universe=waiver_universe, waiver_universe_funnel=waiver_universe_funnel, recommendations=recommendations, preliminary_suggestions=preliminary_suggestions, monitor_candidates=monitor_candidates, health_excluded_diagnostics=pool_evidence["health_excluded_diagnostics"], waiver_candidate_outcomes=requested_outcomes, waiver_explain_player=requested_explanation_name, waiver_position_sections=manager_position_sections, waiver_more_available=manager_more_available, waiver_team_needs=team_needs, waiver_opportunity_status=waiver_opportunity_status, needs=needs, vacancies=vacancies, faab_budget=(meta.get("faab_balance") or {}).get("remaining"), faab_balance=meta.get("faab_balance") or {}, ranking_source=rankings, waiver_evidence=pool_evidence, opportunity_view=build_opportunity_view(current_app.config.get("OPPORTUNITY_EVIDENCE")), roster=roster, grades=grades, counts=counts, wda_roster=wda_roster, wda_candidates=client_wda_candidates, waiver_plan=waiver_plan, selected_player=selected_context, selected_focus=selected_focus, selected_result=selected_result, selected_comparisons=selected_comparisons, selected_screened_summary=selected_screened_summary, waiver_role=waiver_role, waiver_role_coverage=waiver_role_coverage, trending_evidence_state=trending_evidence.get("state"), waiver_manager_plan=waiver_manager_plan, selected_priority=selected_priority, waiver_priority_by_player=waiver_priority_by_player, waiver_playoff_push=waiver_playoff_push)
 
     @bp.route("/trades")
     def trades_page():

@@ -720,7 +720,7 @@ def test_waiver_page_renders_action_before_diagnostics_and_separates_horizons():
     assert '<details class="waiver-card" id="waiver-evidence-methodology">' in rendered
 
 
-def test_selected_suggested_faab_is_prominent_immediately_after_comparison():
+def test_selected_production_check_faab_line_follows_the_comparison_without_a_provisional_band():
     rendered = render_waivers(
         preliminary_suggestions=[{"player_id": "candidate", "player": "Brian Robinson Jr.", "position": "RB", "recommendation_state": "PRELIMINARY_SUGGESTION"}],
         selected_player={"player_id": "selected", "player": "Mike Evans", "position": "WR"},
@@ -740,7 +740,9 @@ def test_selected_suggested_faab_is_prominent_immediately_after_comparison():
     suggested = rendered.index('<p class="selected-faab">')
     depth = rendered.index("Sleeper depth chart:")
     assert observed < suggested < depth
-    assert "FAAB:</strong> $1–$3 provisional · FLEX_CHALLENGER · $79 remaining" in rendered
+    # Without the shared decision's release authority the check's own band and drop are never shown as a claim.
+    assert "FAAB:</strong> Not suggested by this informational check.</p>" in rendered
+    assert "provisional ·" not in rendered and "→ DROP" not in rendered and "Suggested drop:</strong> None from this informational check." in rendered
 
 
 def test_pagewide_best_moves_hides_team_need_only_candidate():
@@ -1535,6 +1537,10 @@ def render_waiver_route(monkeypatch, *, rosters_available=True, disable_comparis
         return real_render(name, **kwargs)
 
     monkeypatch.setattr(owner_operations, "render_template", capture)
+    # The playoff push reads Sleeper matchups and the bracket only outside TESTING; record them and never touch the network.
+    push_reads = []
+    monkeypatch.setattr(owner_operations, "get_matchups", lambda league_id, week: push_reads.append(("matchups", league_id, week)) or [])
+    monkeypatch.setattr(owner_operations, "get_winners_bracket", lambda league_id: push_reads.append(("bracket", league_id)) or [])
     monkeypatch.setattr(owner_operations, "enrich_players", lambda cur, roster, week, **kwargs: roster)
     monkeypatch.setattr(owner_operations, "current_week", lambda cur: 3)
     monkeypatch.setattr(owner_operations, "read_player_opportunity", lambda connection, player_id, season, **kwargs: dict(readers.get(player_id) or {"state": "UNAVAILABLE", "rows": [], "blockers": ["OPPORTUNITY_READER_NO_ROWS"]}))
@@ -1625,6 +1631,7 @@ def render_waiver_route(monkeypatch, *, rosters_available=True, disable_comparis
     captured["executed_queries"] = list(connection.executed_queries)
     captured["source_reads"] = source_reads
     captured["production_reads"] = production_reads
+    captured["push_reads"] = push_reads
     return response, captured
 
 
@@ -1663,6 +1670,51 @@ def test_waiver_route_missing_cache_refreshes_once_and_discloses_failure(monkeyp
     assert "Ranking refresh failed: OSError" in html
     assert "Freshness:</strong> UNAVAILABLE" in html
     assert "No current verified ranks" in html
+
+
+def test_waiver_route_renders_the_playoff_push_first_without_live_sleeper_reads_under_test(monkeypatch):
+    response, captured = render_waiver_route(monkeypatch)
+    html = response.get_data(as_text=True)
+    push = captured["waiver_playoff_push"]
+    assert response.status_code == 200 and captured["push_reads"] == []
+    assert (push["contract_id"], push["submits_transactions"], push["faab"]["value_bid"]) == ("waiver.playoff_push.v1", False, "VALUE-BASED BID UNAVAILABLE")
+    assert html.index('id="waiver-playoff-push"') < html.index('id="waiver-plan"') < html.index('id="waiver-diagnostics"')
+    # Without a bracket or matchups the facts stay unavailable instead of being guessed.
+    assert push["playoffs"]["state"] == push["opponent"]["state"] == "UNAVAILABLE"
+
+
+def test_waiver_route_reads_matchups_and_bracket_only_live(monkeypatch):
+    import owner_operations
+
+    monkeypatch.setattr(owner_operations, "get_nfl_state", lambda: {"season": 2026, "season_type": "regular", "week": 3})
+    monkeypatch.setattr(owner_operations, "read_cached_rankings", lambda *args, **kwargs: {"cache_missing": False, "horizons": {}})
+
+    response, captured = render_waiver_route(monkeypatch, testing=False)
+
+    assert response.status_code == 200
+    assert captured["push_reads"] == [("matchups", "controlled", 3), ("bracket", "controlled")]
+
+
+def test_waiver_route_reads_observed_team_statistics_only_from_the_stored_file_and_only_live(monkeypatch):
+    import owner_operations
+
+    reads = []
+
+    def stored_file(path, **kwargs):
+        reads.append((str(path), kwargs.get("season")))
+        return {"currency": "UNAVAILABLE", "reason": "No team statistics are stored yet; the scheduled nflverse refresh publishes them."}
+
+    monkeypatch.setattr(owner_operations, "read_team_defense", stored_file)
+    with monkeypatch.context() as patch:
+        response, captured = render_waiver_route(patch)
+    assert response.status_code == 200 and reads == [] and captured["waiver_playoff_push"]["state"] == "AVAILABLE"
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_operations, "get_nfl_state", lambda: {"season": 2026, "season_type": "regular", "week": 3})
+        patch.setattr(owner_operations, "read_cached_rankings", lambda *args, **kwargs: {"cache_missing": False, "horizons": {}})
+        response, captured = render_waiver_route(patch, testing=False)
+    # A live page view reads the refresh's published file once and nothing else: no nflverse request and no database write.
+    assert response.status_code == 200 and [path.rsplit("/", 1)[-1] for path, _ in reads] == ["nflverse-team-defense.json"]
+    assert all(query.lstrip().upper().startswith("SELECT") for query in captured["executed_queries"])
 
 
 def test_waiver_route_manual_refresh_redirects_without_rendering_page(monkeypatch):
@@ -1775,6 +1827,26 @@ def test_selected_route_joins_sleeper_depth_and_espn_news_by_stable_ids(monkeypa
     assert comparison["depth_chart_context"]["candidate"]["decision_effect"] == "SCREENING_ONLY"
     assert "Candidate update" in html
     assert "not an expected role or duration claim" in html
+
+
+def test_waiver_route_restates_the_shared_decision_on_a_production_check_add(monkeypatch):
+    import owner_operations
+
+    # The observed-production check itself is stubbed to its ADD outcome; the route, the shared decision, and the release check are real.
+    production_add = selected_comparison_fixture()
+    assert production_add["decision"] == "ADD" and production_add["faab"]["state"] == "PROVISIONAL"
+    monkeypatch.setattr(owner_operations, "waiver_selected_player_comparison", lambda *args, **kwargs: dict(production_add))
+    bench = {"player_id": "s-bench", "player": "Bench WR", "position": "WR", "team": "NYJ", "gsis_id": "gsis-bench"}
+    response, captured = render_waiver_route(monkeypatch, selected_player_id="s-bench", extra_rostered_player=bench)
+    html = response.get_data(as_text=True)
+    result = captured["selected_result"]
+    assert response.status_code == 200 and captured["waiver_decision"]["moves"] == []
+    assert result["release_authority"]["state"] == "NOT_AUTHORIZED" and result["decision_label"] == "PRODUCTION EDGE OVER Bench WR"
+    assert result["release_authority"]["text"].startswith("The waiver decision does not release Bench WR")
+    checker = html[html.index('id="selected-waiver-primary"'):]
+    checker = checker[:checker.index("</section>")]
+    assert "PRODUCTION EDGE OVER Bench WR ·" in checker and "observed production, informational</h4>" in checker
+    assert "→ DROP" not in checker and "provisional" not in checker and "FAAB:</strong> Not suggested by this informational check." in checker
 
 
 def test_selected_roster_player_with_no_relevant_candidates_returns_no_actionable_upgrade(monkeypatch):
@@ -4110,6 +4182,36 @@ def test_production_check_hold_is_never_shown_as_a_waiver_hold(candidate_points,
     checker = checker[:checker.index("</section>")]
     assert f"<h4>{label} · observed production, informational</h4>" in checker and f"<h4>{label} · vs Second WR (WR)</h4>" in checker
     assert "FAAB:</strong> Not suggested by this informational check." in checker
+
+
+@pytest.mark.parametrize("authority,heading,alternative,drop,effect", [
+    ({"state": "NOT_AUTHORIZED", "text": "The waiver decision does not release Selected WR (DROP STATUS PROTECTED: Backup for Starter WR (Questionable) at WR this week.)."},
+     "PRODUCTION EDGE OVER Selected WR · Available WR · observed production, informational", "PRODUCTION EDGE OVER Selected WR · Second WR (WR) · informational",
+     "None from this informational check. The waiver decision does not release Selected WR", "No roster change from this informational check."),
+    ({"state": "AUTHORIZED", "priority": 1, "text": "verified by Priority Move #1"}, "ADD Available WR → DROP Selected WR · verified by Priority Move #1",
+     "ADD · Second WR (WR) · verified by Priority Move #1", "Selected WR — verified by Priority Move #1", None),
+])
+def test_move_checker_production_add_reads_as_a_claim_only_when_the_shared_decision_releases_the_player(authority, heading, alternative, drop, effect):
+    from owner_operations import production_check_label
+    selected = {"player_id": "s-selected", "player": "Selected WR", "position": "WR", "is_starter": False, "valid": True}
+    result = selected_comparison_fixture()
+    assert result["decision"] == "ADD" and result["faab"]["state"] == "PROVISIONAL" and result["suggested_drop"]["player"] == "Selected WR"
+    result = {**result, "release_authority": authority}
+    result["decision_label"] = production_check_label(result, selected)
+    assert result["decision_label"] == ("ADD" if authority["state"] == "AUTHORIZED" else "PRODUCTION EDGE OVER Selected WR")
+    candidate = {"player_id": "s-candidate", "player": "Available WR", "position": "WR"}
+    rendered = render_waivers(selected_result=result, selected_player=selected, preliminary_suggestions=[preliminary_candidate()],
+                              selected_comparisons=[{**candidate, "selected_comparison": result}, {**candidate, "player": "Second WR", "selected_comparison": result}],
+                              wda_roster=[{"player_id": "s-selected", "player": "Selected WR", "position": "WR"}])
+    checker = rendered[rendered.index('id="selected-waiver-primary"'):]
+    checker = checker[:checker.index("</section>")]
+    assert f"<h4>{heading}</h4>" in checker and f"<h4>{alternative}</h4>" in checker
+    assert f"Suggested drop:</strong> {drop}" in checker
+    # The check's own provisional band never appears: only the shared decision states FAAB evidence for a supported move.
+    assert "provisional" not in checker and "FAAB:</strong> Not suggested by this informational check." in checker
+    assert ("→ DROP" in checker) is (authority["state"] == "AUTHORIZED")
+    if effect:
+        assert f"Roster effect:</strong> {effect}" in checker and result["roster_effect"] not in checker
     assert re.search(r"\bHOLD\b", re.sub(r"<[^>]+>", " ", checker)) is None
 
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Refresh the nflverse role evidence that the Waivers page reads (W6): targets and carries, and offensive snap share.
+"""Refresh the nflverse evidence that the Waivers page reads (W6): targets and carries, offensive snap share, and observed team-defense
+statistics.
 
 Reuses the existing importers' builders and atomic publishers: stats_player_week through imports/import_nflverse_opportunity.py into
 player_opportunity_evidence, and snap_counts with the nflverse players PFR-to-GSIS crosswalk through imports/import_nflverse_snap_counts.py
-into snap_share_evidence. Only completed weeks are published: the boundary is the latest week whose every game has a result in the
-automated nflverse schedule already stored in nfl_schedule. Each source replaces its weeks in one transaction; a source that fails keeps
-its previously stored rows and their original retrieval time, so a failed refresh never makes old evidence current. Requests to nflverse
-are read-only, and viewing /waivers never runs this command.
+into snap_share_evidence. stats_team_week (team sacks, takeaways, sacks allowed, giveaways) goes through services/team_defense_evidence.py into
+instance/nflverse-team-defense.json, replaced by one atomic rename. Only completed weeks are published: the boundary is the latest week whose
+every game has a result in the automated nflverse schedule already stored in nfl_schedule. Each source replaces its weeks in one transaction
+(or one rename); a source that fails keeps its previously stored rows and their original retrieval time, so a failed refresh never makes old
+evidence current. Requests to nflverse are read-only, and viewing /waivers never runs this command.
 
 scheduler/opportunity-evidence-refresh.timer runs this same command every six hours; it stays usable by hand for an immediate refresh.
 Every successful run reacquires each provider artifact, so retrieved_at is a real retrieval time, and an artifact identical to the one
@@ -43,6 +45,9 @@ STORED_FIELDS = ("currency", "completeness", "verified_through_week", "completed
                  "retrieved_at", "source_recorded_at", "threshold_id", "blocker", "reason")
 ENTRY_ORDER = ("state", "stage", "error", "rows_published", "prior_evidence", "acquired", "stored_before", "stored")
 EXIT_CODES = {"success": 0, "no_source_update": 0, "no_completed_week": 0, "partial": 2}
+# Observed team statistics are a file the app reads, not a table: its stored state comes from the same reader /waivers uses.
+TEAM_DEFENSE_KEY = "stats_team_week"
+TEAM_DEFENSE_PATH = ROOT / "instance" / "nflverse-team-defense.json"
 
 
 def read_schedule(connection: Any, season: int) -> list[dict]:
@@ -124,7 +129,19 @@ def _snap_step(season: int, through_week: int, environ: Mapping[str, str]) -> tu
     return evidence, _blocker, publish_snap_share
 
 
-STEPS = (("stats_player_week", _opportunity_step), ("snap_counts", _snap_step))
+def _team_defense_step(season: int, through_week: int, environ: Mapping[str, str]) -> tuple[dict, Callable, Callable]:
+    from services.team_defense_evidence import RELEASE_URL, build_team_defense_evidence, publication_blocker, publish_team_defense
+    evidence = build_team_defense_evidence(RELEASE_URL.format(season=season), season=season, through_week=through_week)
+    return evidence, publication_blocker, lambda connection, evidence: publish_team_defense(TEAM_DEFENSE_PATH, evidence)
+
+
+def _team_defense_stored(season: int, schedule_rows: list[dict], environ: Mapping[str, str]) -> dict[str, Any]:
+    from services.team_defense_evidence import read_team_defense
+    view = read_team_defense(TEAM_DEFENSE_PATH, season=season, schedule_rows=schedule_rows, environ=environ)
+    return {field: view.get(field) for field in STORED_FIELDS}
+
+
+STEPS = (("stats_player_week", _opportunity_step), ("snap_counts", _snap_step), (TEAM_DEFENSE_KEY, _team_defense_step))
 
 
 def refresh_opportunity_evidence(connection: Any, *, season: int, dry_run: bool = False, environ: Mapping[str, str] | None = None,
@@ -154,6 +171,9 @@ def refresh_opportunity_evidence(connection: Any, *, season: int, dry_run: bool 
         before = {}
         result["stored_before_error"] = f"{type(exc).__name__}: {exc}"
         _rollback(connection)
+    if any(key == TEAM_DEFENSE_KEY for key, _ in steps):
+        from services.team_defense_evidence import stored_summary
+        before = {**before, TEAM_DEFENSE_KEY: stored_summary(TEAM_DEFENSE_PATH, season)}
     for key, step in steps:
         entry: dict[str, Any] = {"stored_before": before.get(key)}
         stage = "acquisition"
@@ -184,6 +204,11 @@ def refresh_opportunity_evidence(connection: Any, *, season: int, dry_run: bool 
     except Exception as exc:
         _rollback(connection)
         after = {key: {"currency": "BLOCKED", "reason": f"Evaluation: {type(exc).__name__}: {exc}"} for key, _ in steps}
+    if TEAM_DEFENSE_KEY in result["sources"]:
+        try:
+            after = {**after, TEAM_DEFENSE_KEY: _team_defense_stored(season, schedule_rows, environ)}
+        except Exception as exc:
+            after = {**after, TEAM_DEFENSE_KEY: {"currency": "BLOCKED", "reason": f"Evaluation: {type(exc).__name__}: {exc}"}}
     for key, entry in result["sources"].items():
         entry["stored"] = after.get(key) or {"currency": "UNAVAILABLE", "reason": "The stored evidence could not be evaluated."}
         result["sources"][key] = {name: entry[name] for name in ENTRY_ORDER if name in entry}
@@ -213,7 +238,7 @@ def _emit(result: Mapping[str, Any]) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Refresh nflverse role evidence (targets, carries, offensive snap share) for completed weeks.")
+    parser = argparse.ArgumentParser(description="Refresh nflverse evidence (targets, carries, offensive snap share, team-defense statistics) for completed weeks.")
     parser.add_argument("--season", type=int, default=None, help="Season to refresh (default: Sleeper's current NFL season).")
     parser.add_argument("--dry-run", action="store_true", help="Retrieve and validate without writing to the database.")
     args = parser.parse_args(argv)

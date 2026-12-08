@@ -55,6 +55,26 @@ def test_kicker_alias_and_defense_team_ids_are_not_false_identity_failures():
     assert not evaluate(data, STATE, NOW)["horizons"]["this_week"]["ranks"]
 
 
+def test_week_coverage_names_a_fresh_scrape_that_still_ranks_last_weeks_games():
+    data = snapshot()
+    weekly = data["artifacts"]["fp_latest_weekly.csv"]["rows"]
+    weekly.append({**weekly[0], "player_game_kickoff_ts": "NA"})
+    # Sleeper has rolled to Week 5, but the fresh scrape still lists the Week 4 game: diagnosed, never accepted.
+    rollover = evaluate(data, {**STATE, "week": 5}, NOW)["horizons"]["this_week"]
+    assert (rollover["state"], rollover["freshness_state"], rollover["ranks"]) == ("UNAVAILABLE", "FRESH", {})
+    assert rollover["week_coverage"] == {"state": "EARLIER_WEEK_ONLY", "target_week": 5, "source_weeks": {"4": 1}, "latest_source_week": 4, "undated_rows": 1}
+    summary = ranking_horizon_summary({"horizons": {"this_week": rollover}}, "this_week", full_ppr=True)
+    assert (summary["state"], summary["blocker"]) == ("SOURCE_UNAVAILABLE", "CURRENT_WEEK_NOT_YET_PUBLISHED")
+    assert summary["reason"].startswith("Week 5 consensus ranks are not published yet: the source's newest file (scraped 2026-10-03) still ranks Week 4 games.")
+    assert evaluate(data, STATE, NOW)["horizons"]["this_week"]["week_coverage"]["state"] == "TARGET_WEEK"
+    assert evaluate(data, {**STATE, "week": 3}, NOW)["horizons"]["this_week"]["week_coverage"]["state"] == "LATER_WEEK_ONLY"
+    assert evaluate(data, {**STATE, "season_type": "post"}, NOW)["horizons"]["this_week"]["week_coverage"]["state"] == "WEEK_UNVERIFIED"
+    assert "week_coverage" not in evaluate(data, STATE, NOW)["horizons"]["rest_of_season"]
+    # A later-week file is not the rollover gap, so the existing blocked explanation stands.
+    assert ranking_horizon_summary({"horizons": {"this_week": evaluate(data, {**STATE, "week": 3}, NOW)["horizons"]["this_week"]}}, "this_week",
+                                   full_ppr=True)["blocker"] != "CURRENT_WEEK_NOT_YET_PUBLISHED"
+
+
 def test_missing_kickoff_is_not_reported_as_invalid_rank():
     data = snapshot()
     row = data["artifacts"]["fp_latest_weekly.csv"]["rows"][0]

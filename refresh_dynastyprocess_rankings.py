@@ -21,7 +21,8 @@ Usage: python refresh_dynastyprocess_rankings.py
 Status (exit code): success (0) a new upstream commit is published and fresh current-week ranks exist for the verified week at every
 supported position; no_source_update (0) the same, with the upstream commit unchanged; partial (2) the cache is published, but
 current-week ranks are stale, unavailable for the verified week, missing a position, or could not be checked against Sleeper's player
-catalog; failed (1) the NFL week could not be read or verified, the release could not be acquired or published, or its current-week
+catalog (CURRENT_WEEK_NOT_YET_PUBLISHED names the weekly rollover gap: a fresh scrape whose games all belong to an earlier NFL week);
+failed (1) the NFL week could not be read or verified, the release could not be acquired or published, or its current-week
 source date is in the future.
 """
 from __future__ import annotations
@@ -67,6 +68,7 @@ def _horizon_view(published: Mapping[str, Any], previous: Mapping[str, Any], hor
             "source_age_seconds": data.get("latest_source_age_seconds"), "threshold_seconds": data.get("max_age_seconds"),
             "published_rank_count": len(ranks), "supported_source_row_count": (data.get("reconciliation") or {}).get("supported_scope_rows", 0),
             "position_counts": counts, "rejections": dict(sorted((data.get("rejections") or {}).items())),
+            "week_coverage": data.get("week_coverage"),
             "source_url": data.get("source_url"), "checksum": data.get("checksum"),
             "artifact_changed": None if not data.get("checksum") else data.get("checksum") != before.get("checksum")}
 
@@ -82,7 +84,9 @@ def _current_week_blockers(view: dict[str, Any]) -> list[str]:
     elif freshness != "FRESH":
         blockers.append("CURRENT_WEEK_SOURCE_UNAVAILABLE")
     elif view["state"] != "AVAILABLE" or not view["published_rank_count"]:
-        blockers.append("CURRENT_WEEK_RANKS_UNAVAILABLE")
+        # A fresh scrape that still ranks only earlier weeks' games: the publisher has not rolled over to Sleeper's new week yet.
+        blockers.append("CURRENT_WEEK_NOT_YET_PUBLISHED" if (view.get("week_coverage") or {}).get("state") == "EARLIER_WEEK_ONLY"
+                        else "CURRENT_WEEK_RANKS_UNAVAILABLE")
     elif missing := [position for position, count in view["position_counts"].items() if not count]:
         blockers.append("CURRENT_WEEK_POSITION_COVERAGE_INCOMPLETE")
         view["missing_positions"] = missing
