@@ -702,3 +702,46 @@ def test_head_to_head_state_is_neutral_and_order_independent():
     undecided = [recommend_defense(cle(), order, defense_evidence=evidence(tied), schedule_rows=NYJ_SCHEDULE, season=SEASON, week=WEEK,
                                    now=REC_NOW)["selection"]["head_to_head"] for order in ([lac(), lv()], [lv(), lac()])]
     assert [(duel["state"], duel["winner_player_id"]) for duel in undecided] == [("UNDECIDED", None)] * 2
+
+
+# --- explicit Sleeper non-playing status on a team DEF ----------------------------------------------------------------------------------
+def test_def_starter_out_requires_replacement_and_the_rule_is_neutrally_blocked():
+    from services.lineup_decision_intelligence import build_lineup_decision
+    rows, kwargs, defense, _, _ = real_inputs(extra_def=True)
+    rows[1]["injury_status"] = "Out"
+    lineup = build_lineup_decision(rows, defense_evidence=defense, **kwargs)
+    slot = def_slot(lineup)
+    recommendation = slot["defense_recommendation"]
+    assert (slot["status"], slot["recommended"]) == ("REPLACEMENT_REQUIRED", None)
+    assert (recommendation["state"], recommendation["action"], recommendation["headline"], recommendation["blocker"]) == ("BLOCKED", "NONE", None, "CURRENT_STARTER_UNAVAILABLE")
+    assert recommendation["applied"] is False and "Browns DEF cannot play (Out)" in recommendation["why"]
+    for text in (recommendation["why"], slot["why"]):
+        assert "Keep Browns DEF" not in text and "Browns DEF stays" not in text
+    browns = next(player for player in lineup["players"] if player["player_id"] == "CLE")
+    assert (browns["availability"], browns["health"]["state"]) == ("UNAVAILABLE", "OUT")
+
+
+@pytest.mark.parametrize("status", ["Out", "IR", "Suspended"])
+def test_def_bench_non_playing_status_is_gated_out_and_never_recommended(status):
+    from services.lineup_decision_intelligence import build_lineup_decision
+    rows, kwargs, defense, _, _ = real_inputs(extra_def=True)
+    rows[2]["injury_status"] = status  # LAC would otherwise be the CHANGE
+    lineup = build_lineup_decision(rows, defense_evidence=defense, **kwargs)
+    recommendation = def_slot(lineup)["defense_recommendation"]
+    assert [(row["team"], row["blocker"]) for row in recommendation["alternatives_gated"]] == [("LAC", "ALTERNATIVE_UNAVAILABLE")]
+    assert [row["team"] for row in recommendation["alternatives_evaluated"]] == ["NYJ"]
+    assert (recommendation.get("recommended") or {}).get("player_id") != "LAC"
+    assert all((change.get("start") or {}).get("player_id") != "LAC" for change in lineup["changes"])
+
+
+@pytest.mark.parametrize("status", ["", None, "Not applicable", "Active", "Questionable"])
+def test_def_without_a_non_playing_status_stays_available_and_unchanged(status):
+    from services.lineup_decision_intelligence import build_lineup_decision
+    rows, kwargs, defense, _, _ = real_inputs()
+    rows[1]["injury_status"] = rows[2]["injury_status"] = status
+    lineup = build_lineup_decision(rows, defense_evidence=defense, **kwargs)
+    slot = def_slot(lineup)
+    assert slot["defense_recommendation"]["state"] == "CHANGE" and slot["recommended"]["player_id"] == "LAC"
+    for player in lineup["players"]:
+        if player["position"] == "DEF":
+            assert (player["availability"], player["health"]["state"]) == ("AVAILABLE", "NOT_APPLICABLE")

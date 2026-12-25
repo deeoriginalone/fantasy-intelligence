@@ -86,3 +86,47 @@ def test_source_schema_and_release_metadata_fail_closed():
     invalid_version, _ = acquire_fixture(source_fixture([]), release_version="not-a-commit")
     assert invalid_version["state"] == "BLOCKED"
     assert invalid_version["blockers"] == ["DYNASTYPROCESS_RELEASE_METADATA_UNVERIFIED"]
+
+def _cached_source(monkeypatch, responses):
+    import services.dynastyprocess_identity_source as source
+    calls = []
+    now = [1000.0]
+
+    def fetch(url):
+        calls.append(url)
+        outcome = responses[0] if len(responses) == 1 else responses.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome[url]
+    monkeypatch.setattr(source, "_fetch_bytes", fetch)
+    monkeypatch.setattr(source, "_clock", lambda: now[0])
+    source._acquire_cached.cache_clear()
+    monkeypatch.setattr(source, "_cache", {})
+    return source, calls, now
+
+
+def _ok_responses():
+    release = [{"sha": VERSION, "commit": {"committer": {"date": RELEASED_AT}}}]
+    return {COMMIT_API_URL: json.dumps(release).encode(),
+            RAW_FILE_URL.format(version=VERSION): source_fixture([("sleeper-1", "gsis-1", "Name")])}
+
+
+def test_a_blocked_fetch_is_reused_only_for_the_negative_ttl_then_retried(monkeypatch):
+    source, calls, now = _cached_source(monkeypatch, [OSError("HTTP Error 503"), _ok_responses()])
+    first = acquire_dynastyprocess_identity_source()
+    assert first["state"] == "BLOCKED" and first["blockers"] == ["DYNASTYPROCESS_IDENTITY_RETRIEVAL_FAILED"] and len(calls) == 1
+    now[0] += source.NEGATIVE_CACHE_SECONDS - 1
+    assert acquire_dynastyprocess_identity_source() is first and len(calls) == 1  # within the TTL: no request per call
+    now[0] += 1
+    retried = acquire_dynastyprocess_identity_source()
+    assert retried["state"] != "BLOCKED" and retried["mappings"][0]["gsis_id"] == "gsis-1" and len(calls) == 3
+
+
+def test_a_successful_fetch_is_cached_for_the_process_and_refresh_still_clears(monkeypatch):
+    from services.dynastyprocess_identity_source import refresh_dynastyprocess_identity_source
+    source, calls, now = _cached_source(monkeypatch, [_ok_responses()])
+    first = acquire_dynastyprocess_identity_source()
+    now[0] += 10 * source.NEGATIVE_CACHE_SECONDS
+    assert acquire_dynastyprocess_identity_source() is first and len(calls) == 2  # never re-fetched
+    refreshed = refresh_dynastyprocess_identity_source()
+    assert refreshed is not first and refreshed["state"] == first["state"] and len(calls) == 4

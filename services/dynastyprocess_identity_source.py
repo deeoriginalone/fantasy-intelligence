@@ -7,7 +7,8 @@ import io
 import json
 import re
 from datetime import datetime, timezone
-from functools import lru_cache
+import threading
+import time
 from typing import Any, Callable
 from urllib.request import Request, urlopen
 
@@ -17,6 +18,9 @@ ARTIFACT_ID = "DynastyProcess/files/db_playerids.csv"
 SCHEMA_VERSION = "dynastyprocess-player-identities.v1"
 LICENSE_ID = "GPL-3.0"
 REQUIRED_COLUMNS = {"sleeper_id", "gsis_id"}
+# A successful artifact is kept for the process lifetime (unchanged); a BLOCKED result (rate limit, outage) is reused only for this many
+# seconds and then retried, so one transient failure never pins identities unresolved until restart and GitHub is not hit per request.
+NEGATIVE_CACHE_SECONDS = 300
 
 
 def acquire_dynastyprocess_identity_source(
@@ -36,9 +40,33 @@ def refresh_dynastyprocess_identity_source() -> dict[str, Any]:
     return _acquire_cached()
 
 
-@lru_cache(maxsize=1)
+_clock: Callable[[], float] = time.monotonic
+_cache: dict[str, Any] = {}
+_cache_lock = threading.Lock()
+
+
 def _acquire_cached() -> dict[str, Any]:
-    return _acquire(_fetch_bytes, None)
+    with _cache_lock:
+        if "success" in _cache:
+            return _cache["success"]
+        blocked = _cache.get("blocked")
+        if blocked is not None and _clock() - blocked[0] < NEGATIVE_CACHE_SECONDS:
+            return blocked[1]
+        result = _acquire(_fetch_bytes, None)
+        if result.get("state") == "BLOCKED":
+            _cache["blocked"] = (_clock(), result)
+        else:
+            _cache.clear()
+            _cache["success"] = result
+        return result
+
+
+def _cache_clear() -> None:
+    with _cache_lock:
+        _cache.clear()
+
+
+_acquire_cached.cache_clear = _cache_clear  # type: ignore[attr-defined]  # same interface the lru_cache exposed
 
 
 def _acquire(fetch_bytes: Callable[[str], bytes], retrieved_at: Any) -> dict[str, Any]:

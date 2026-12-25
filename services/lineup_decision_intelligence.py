@@ -41,12 +41,15 @@ from services.lineup_projection import (
 )
 from services.team_health import normalize_health
 from services.defense_decision_comparison import recommend_defense, recommendation_summary, unavailable_recommendation
+from services import position_decision_comparison as position_rule
 from services.weekly_lineup_intelligence import STARTER_SLOTS, confidence as evidence_completeness
 
 SCHEMA_VERSION = "lineup-decision.v1"
 logger = logging.getLogger(__name__)
 DEF_RULE_STATUS_LABEL = "Preliminary change (experimental DEF rule)"
 DEF_RULE_TAG = "(PRELIMINARY, experimental)"
+POSITION_RULE_STATUS_LABEL = "Preliminary change (experimental position rule)"
+RULE_BASES = {"DEFENSE_EVIDENCE", "POSITION_EVIDENCE"}
 VALUE_BASIS = "REPOSITORY_WEEKLY_SCORE"
 VALUE_UNIT = "weekly value points"
 VALUE_DEFINITION = "Repository Weekly Score: season projection / 17, adjusted by the matchup modifier and health multiplier."
@@ -97,9 +100,10 @@ DRIVER_LABELS = {
     "MULTI_FACTOR": "Multi-factor",
     "REDUCED_SCOPE": "Reduced scope: evidence incomplete",
     "DEFENSE_EVIDENCE_DRIVEN": "Defense evidence (PRELIMINARY experimental equal-vote rule)",
+    "POSITION_EVIDENCE_DRIVEN": "Position evidence (PRELIMINARY experimental equal-vote rule)",
 }
 PINNED_LOCK_STATES = ("LOCKED", "LOCK_UNVERIFIED")
-NOT_COMPARABLE_REASONS = {"BYE", "HEALTH", "GAME_LOCKED", "IDENTITY_UNRESOLVED"}
+NOT_COMPARABLE_REASONS = {"BYE", "HEALTH", "GAME_LOCKED", "IDENTITY_UNRESOLVED", "NOT_ACTIVE_ROSTER"}
 LOCK_SUMMARY_CONTRACT_ID = "lineup.lock_summary.v1"
 PRIMARY_LOCK_STATES = ("OPEN", "LOCKED", "LOCK_UNVERIFIED", "BYE")
 LOCK_CHIP_LABELS = {"OPEN": "Open", "LOCKED": "Locked", "LOCK_UNVERIFIED": "Lock unverified", "BYE": "Bye", "NOT_APPLICABLE": "Lock n/a"}
@@ -286,12 +290,15 @@ def _health(row, team_health):
     freshness = str(health.get("freshness_state") or "UNAVAILABLE").upper()
     base = {"source": health.get("source") or "UNAVAILABLE", "freshness_state": freshness, "last_verified": health.get("last_verified")}
     raw = str(row.get("injury_status") or "").strip()
-    if _position(row) == "DEF":
-        return {**base, "status": raw or "Not applicable", "state": "NOT_APPLICABLE", "label": "Not applicable", "availability": "AVAILABLE", "verified": True, "impact": "Team defenses have no player injury designation."}
     upper = raw.upper()
     normalized = normalize_health(raw)
+    non_playing = normalized in {"OUT", "IR"} or upper in NON_PLAYING_STATUSES or "RESERVE-RET" in upper
+    # Team defenses carry no player injury designation; only an explicit non-playing status (the same set used for every other position)
+    # makes a DEF unavailable. Blank/absent or any other status keeps the DEF available.
+    if _position(row) == "DEF" and not non_playing:
+        return {**base, "status": raw or "Not applicable", "state": "NOT_APPLICABLE", "label": "Not applicable", "availability": "AVAILABLE", "verified": True, "impact": "Team defenses have no player injury designation."}
     team_verified = health.get("state") == "AVAILABLE" and freshness in VERIFIED_FRESHNESS
-    if normalized in {"OUT", "IR"} or upper in NON_PLAYING_STATUSES or "RESERVE-RET" in upper:
+    if non_playing:
         state = normalized or upper
         impact = "Excluded from the active lineup." if team_verified else "Excluded from the active lineup; the designation comes from unverified health evidence."
         return {**base, "status": raw, "state": state, "label": HEALTH_LABELS.get(state, raw.title()), "availability": "UNAVAILABLE", "verified": team_verified, "impact": impact}
@@ -589,6 +596,10 @@ def _player_views(roster, *, mode, team_health, value_alignment, provider_projec
             availability, reason, scope = "UNAVAILABLE", "BYE", "PLAYER"
         elif health["availability"] == "UNAVAILABLE":
             availability, reason, scope = "UNAVAILABLE", "HEALTH", "PLAYER"
+        elif (row.get("sleeper_taxi") is True or row.get("sleeper_reserve") is True) and current_index is None:
+            # A benched taxi-squad or IR-slot player does not hold an active roster spot, so he is never recommended into the lineup.
+            # A current starter keeps the existing behavior (never silently dropped).
+            availability, reason, scope = "UNAVAILABLE", "NOT_ACTIVE_ROSTER", "PLAYER"
         elif lock["state"] == "LOCKED" and current_index is None:
             # Sleeper locks players at kickoff, so a benched player whose game has started cannot enter the lineup.
             availability, reason, scope = "UNAVAILABLE", "GAME_LOCKED", "PLAYER"
@@ -1130,6 +1141,14 @@ def _cleared_value(view):
     return value / multiplier if value is not None and multiplier else None
 
 
+def _rule_tag(decision):
+    """"(PRELIMINARY, experimental)" for rule-decided slots; a position-rule change to a Questionable player adds a confirm-before-kickoff note."""
+    rec = decision.get("recommended")
+    if decision["basis"] == "POSITION_EVIDENCE" and decision["status"] == "CHANGE" and rec is not None and rec["health"]["state"] == "QUESTIONABLE":
+        return f"{DEF_RULE_TAG} — confirm {_name(rec)} is active before kickoff"
+    return DEF_RULE_TAG
+
+
 def _trigger(code, label, view, slot, evidence, impact):
     return {"code": code, "label": label, "player": _name(view), "slot": slot, "evidence": evidence, "decision_impact": impact, "reevaluation_required": True}
 
@@ -1248,6 +1267,8 @@ def _unavailable_reason(view):
         return "locked: game already started"
     if view["availability_reason"] == "LOCK_UNVERIFIED":
         return "kickoff lock unverified"
+    if view["availability_reason"] == "NOT_ACTIVE_ROSTER":
+        return "taxi or IR slot (not an active roster spot)"
     return f"listed {view['health']['label']}" if view["availability_reason"] == "HEALTH" else "unavailable"
 
 
@@ -1391,7 +1412,7 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
         status = "CHANGE"
     elif rec["availability"] == "UNCERTAIN" and rec.get("availability_scope") == "PLAYER":
         status = "AVAILABILITY_WATCH"
-    elif basis == "DEFENSE_EVIDENCE":
+    elif basis in RULE_BASES:
         status = "STABLE"
     elif not alternatives:
         status = "NO_ALTERNATIVE"
@@ -1435,6 +1456,8 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
             drivers.extend(more)
         elif basis == "DEFENSE_EVIDENCE":
             drivers.append("DEFENSE_EVIDENCE_DRIVEN")
+        elif basis == "POSITION_EVIDENCE":
+            drivers.append("POSITION_EVIDENCE_DRIVEN")
         elif rank_used:
             drivers.append("CONSENSUS_RANK_DRIVEN")
         elif rec is not None and not alternatives:
@@ -1443,7 +1466,7 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
             drivers.append("REDUCED_SCOPE")
     drivers = list(dict.fromkeys(drivers))
     decision = "MONITOR" if rec is None or rec["availability"] != "AVAILABLE" else "FLEX" if slot["flex"] else "START"
-    why = entry["defense_recommendation"]["why"] if basis == "DEFENSE_EVIDENCE" else _why(status=status, basis=basis, slot=label, rec=rec, current=current_view, counterpart=counterpart, unranked=unranked, candidates=entry["candidates"], value_edge=value_edge, notes=notes,
+    why = entry["defense_recommendation"]["why"] if basis == "DEFENSE_EVIDENCE" else entry["position_recommendation"]["why"] if basis == "POSITION_EVIDENCE" else _why(status=status, basis=basis, slot=label, rec=rec, current=current_view, counterpart=counterpart, unranked=unranked, candidates=entry["candidates"], value_edge=value_edge, notes=notes,
                outgoing=outgoing, current_gain=current_gain, unidentified=unidentified, moved_from=moved_from, via=entry.get("via"), rank_edge=rank_edge, rank_gain=rank_gain, rank_decided=rank_used,
                rank_tie=bool(entry.get("rank_tie")), lock_options=lock_options)
     if moved_from and basis != "CURRENT_KEPT":
@@ -1458,7 +1481,8 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
                                                       or (rec["availability"] == "UNCERTAIN" and rec.get("availability_scope") == "PLAYER"
                                                           and rec.get("availability_reason") == "HEALTH"))
     requires_attention = lock_attention or (status in ATTENTION_ORDER and status != "LOCK_UNVERIFIED")
-    status_label = DEF_RULE_STATUS_LABEL if basis == "DEFENSE_EVIDENCE" and status == "CHANGE" else STATUS_LABELS[status]
+    status_label = (DEF_RULE_STATUS_LABEL if basis == "DEFENSE_EVIDENCE" and status == "CHANGE" else
+                    POSITION_RULE_STATUS_LABEL if basis == "POSITION_EVIDENCE" and status == "CHANGE" else STATUS_LABELS[status])
     attention_reasons = [status_label] if requires_attention else []
     if rec is not None and rec["availability"] == "UNCERTAIN" and rec.get("availability_scope") == "PLAYER" and status not in {"AVAILABILITY_WATCH", "LOCKED"}:
         attention_reasons.append(f"{_name(rec)}: {rec['health']['label']}")
@@ -1475,6 +1499,15 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
         }, *_triggers(label, rec, None, value_edge)]
     else:
         what_could_change = _triggers(label, rec, counterpart, value_edge, rank_edge, rank_decided)
+    if basis == "POSITION_EVIDENCE" and status == "CHANGE" and rec is not None and rec["health"]["state"] == "QUESTIONABLE":
+        # The experimental position rule may start a Questionable player; his game status is the first thing to re-check.
+        health = rec["health"]
+        fallback = f" {_name(current_view)} is the starter it replaced." if has_current and current_view is not None else ""
+        what_could_change = [_trigger("POSITION_RULE_GAME_STATUS", f"Game status for {_name(rec)} ({health['label']})", rec, label,
+                                      f"{health['source']} status {health['status']} ({health['freshness_state']})",
+                                      f"If {_name(rec)} is downgraded to Out or Doubtful, the experimental {rec['position']} recommendation for {label} must be "
+                                      f"re-evaluated.{fallback}"),
+                             *[trigger for trigger in what_could_change if not (trigger["code"] == "OFFICIAL_GAME_STATUS" and trigger["player"] == _name(rec))]]
     evidence_used = _evidence_used(basis=basis, status=status, rec=rec, counterpart=counterpart, slot_contract=slot_contract, current_lineup=current_lineup, value_edge=value_edge,
                                    provider_edge=provider_edge, rank_decided=rank_used)
     starter = current_view if has_current else rec
@@ -1521,6 +1554,9 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
     defense = entry.get("defense_recommendation")
     if defense is not None:
         _attach_defense_recommendation(output, defense)
+    position = entry.get("position_recommendation")
+    if position is not None:
+        _attach_position_recommendation(output, position)
     return output
 
 
@@ -1603,6 +1639,97 @@ def _attach_defense_recommendation(output, recommendation):
         reason = f"Close call under the experimental DEF rule: {detail}; keeping {starter}. {reason}"
     output["decision_confidence"] = {"state": "PRELIMINARY", "reason": reason}
     output["evidence_used"].append({"domain": "DEFENSE_EVIDENCE", "source": "my_team.def_recommendation.v1 (projection, expert consensus, nflverse team statistics)",
+                                    "evidence_level": "PRELIMINARY", "used_for": "DECISION"})
+
+
+def _dedicated_position(slot):
+    """QB/RB/WR/TE when the slot accepts exactly that one position (FLEX/SUPER_FLEX slots accept several and are never dedicated)."""
+    eligible = set(slot.get("eligible_positions") or [])
+    return next(iter(eligible)) if len(eligible) == 1 and eligible <= set(position_rule.POSITIONS) else None
+
+
+def _apply_position_recommendations(slots, entries, current_by_index, views, position_input, *, season, week, now):
+    """PRELIMINARY experimental QB/RB/WR/TE rule: decides a dedicated slot only when the engine kept its starter without any supported basis.
+
+    Per position group, rostered bench players of that position (never FLEX/SUPER_FLEX occupants, never current starters) are compared with
+    each kept starter; at most one swap per group. A supported, pinned, or otherwise decided slot is never overridden (NOT_APPLIED). An
+    evaluation error is logged and fails closed to UNAVAILABLE; the engine's own decisions then stand.
+    """
+    position_input = position_input if isinstance(position_input, Mapping) else {}
+    roster_ids = [view["player_id"] for view in views if view["player_id"] is not None]
+    current_ids = {view["player_id"] for view in current_by_index.values()}
+    for position in position_rule.POSITIONS:
+        group = [slot for slot in slots if _dedicated_position(slot) == position and entries.get(slot["index"]) is not None
+                 and current_by_index.get(slot["index"]) is not None]
+        if not group:
+            continue
+        lineup_ids = {item["view"]["player_id"] for item in entries.values() if item["view"] is not None}
+        decided = [slot for slot in group if entries[slot["index"]]["basis"] == "CURRENT_KEPT" and entries[slot["index"]]["view"] is current_by_index[slot["index"]]]
+        bench = sorted((view for view in views if view["player_id"] is not None and view["player_id"] not in lineup_ids and view["player_id"] not in current_ids
+                        and view["position"] == position), key=lambda view: (_rank_of(view) is None, _rank_of(view) or 0, str(view["player_id"])))
+        for slot in group:
+            if slot in decided:
+                continue
+            entry = entries[slot["index"]]
+            reason = (f"No experimental {position} recommendation: the lineup engine already decided this slot "
+                      f"({entry['basis'].replace('_', ' ').lower()}), so the experimental rule does not override it.")
+            entries[slot["index"]] = {**entry, "position_recommendation": {**position_rule.unavailable_recommendation(position=position), "state": "NOT_APPLIED",
+                                                                          "why": reason, "reason": reason, "applied": False}}
+        if not decided:
+            continue
+        try:
+            results = position_rule.recommend_position_group(
+                position, [{"index": slot["index"], "slot": slot["slot"], "view": current_by_index[slot["index"]]} for slot in decided], bench,
+                evidence=position_input.get("evidence"), season=season, week=week, now=now, roster_player_ids=roster_ids)
+            changes = [slot for slot in decided if results[slot["index"]]["state"] == "CHANGE"]
+            if len(changes) > 1:
+                raise RuntimeError("more than one change in a position group")
+            for slot in changes:
+                chosen = (results[slot["index"]].get("recommended") or {}).get("player_id")
+                if chosen in lineup_ids or not any(view["player_id"] == chosen for view in bench):
+                    raise RuntimeError("the recommended player is not an eligible bench player")
+        except Exception:  # noqa: BLE001 - fail closed: the engine's own decisions stand
+            logger.exception("Experimental %s recommendation could not be evaluated", position)
+            for slot in decided:
+                entries[slot["index"]] = {**entries[slot["index"]], "position_recommendation": {**position_rule.unavailable_recommendation(position=position),
+                                                                                              "applied": False}}
+            continue
+        for slot in decided:
+            index = slot["index"]
+            recommendation = results[index]
+            applied = recommendation["state"] in {"CHANGE", "KEEP", "CLOSE_CALL"}
+            recommendation = {**recommendation, "applied": applied}
+            if applied and recommendation["state"] == "CHANGE":
+                chosen = recommendation["recommended"]["player_id"]
+                alternative = next(view for view in bench if view["player_id"] == chosen)
+                entries[index] = {"view": alternative, "basis": "POSITION_EVIDENCE", "candidates": [], "via": {}, "position_recommendation": recommendation}
+            elif applied:
+                entries[index] = {**entries[index], "basis": "POSITION_EVIDENCE", "position_recommendation": recommendation}
+            else:
+                entries[index] = {**entries[index], "position_recommendation": recommendation}
+
+
+def _attach_position_recommendation(output, recommendation):
+    """Mirror of the DEF attachment: adds the recommendation and, when the rule decided the slot, its PRELIMINARY confidence context."""
+    output["position_recommendation"] = recommendation
+    position = recommendation.get("position") or "position"
+    if output["basis"] != "POSITION_EVIDENCE":
+        if recommendation.get("state") == "LIMITED":
+            output["why"] = f"{output['why']} Experimental {position} rule (PRELIMINARY): {recommendation['why']}"
+        elif recommendation.get("state") in {"BLOCKED", "UNAVAILABLE"}:
+            output["why"] = f"{output['why']} {recommendation['why']}"
+        return
+    reason = ("Experimental equal-vote rule over three evidence families (forecast, recent opportunity, opponent matchup); not a validated "
+              "prediction model, so the call is preliminary.")
+    if recommendation.get("state") == "CLOSE_CALL":
+        starter = (recommendation.get("recommended") or {}).get("player") or "the starter"
+        votes = recommendation.get("votes") or {}
+        detail = (f"{recommendation.get('families_compared')} families compared, votes {votes.get('ALTERNATIVE', 0)}–{votes.get('CURRENT', 0)} "
+                  "for the bench player")
+        reason = f"Close call under the experimental {position} rule: {detail}; keeping {starter}. {reason}"
+    output["decision_confidence"] = {"state": "PRELIMINARY", "reason": reason}
+    output["evidence_used"].append({"domain": "POSITION_EVIDENCE", "source": f"{position_rule.RECOMMENDATION_CONTRACT_ID} (projection, expert consensus, "
+                                                                             "nflverse player usage and points allowed)",
                                     "evidence_level": "PRELIMINARY", "used_for": "DECISION"})
 
 
@@ -1743,6 +1870,9 @@ def _confidence_summary(decisions):
     if "DEGRADED" in states:
         return {"state": "DEGRADED", "reason": f"{states.count('DEGRADED')} of {len(contested)} contested slot(s) carry availability or comparability limits."}
     if "PRELIMINARY" in states:
+        if any(decision["basis"] == "POSITION_EVIDENCE" for decision in contested):
+            return {"state": "PRELIMINARY", "reason": "Contested slots are supported by preliminary evidence (weekly values, this week's consensus ranks, or the "
+                                                      "experimental DEF/position evidence rules); no validated certainty model exists."}
         if any(decision["basis"] == "DEFENSE_EVIDENCE" for decision in contested):
             return {"state": "PRELIMINARY", "reason": "Contested slots are supported by preliminary evidence (weekly values, this week's consensus ranks, or the "
                                                       "experimental DEF evidence rule); no validated certainty model exists."}
@@ -1913,9 +2043,11 @@ def _open_deadline(views):
 
 
 def _review_decisions(decisions):
-    """Open slots where the preliminary projection favors a bench alternative; comparisons only exist between pre-kickoff players."""
+    """Open slots where the preliminary projection favors a bench alternative; comparisons only exist between pre-kickoff players. Slots the
+    experimental DEF/position rule already decided are skipped: their cards state the call."""
     return [decision for decision in decisions
-            if (decision.get("projection_comparison") or {}).get("state") in {"CLOSE_CALL", "SUPPORTED_COMPARISON"}
+            if decision.get("basis") not in RULE_BASES
+            and (decision.get("projection_comparison") or {}).get("state") in {"CLOSE_CALL", "SUPPORTED_COMPARISON"}
             and decision["projection_comparison"].get("preferred") == "ALTERNATIVE"]
 
 
@@ -1990,8 +2122,8 @@ def _summary(decisions, pairs, notices, has_current, lock_summary):
         verb = "FLEX" if first["flex"] else "START"
         sit = next((pair["sit"] for pair in starts if pair["index"] == first["index"]), None)
         action = f"{verb} {_name(first['recommended'])}" + (f" over {_name(sit)}" if sit is not None else f" at {first['slot']}")
-        if first["basis"] == "DEFENSE_EVIDENCE":
-            action += f" {DEF_RULE_TAG}"
+        if first["basis"] in RULE_BASES:
+            action += f" {_rule_tag(first)}"
     else:
         action = f"Monitor {_name(first['recommended'])} ({first['recommended']['health']['label']}) before kickoff"
     if first is not None and first["status"] != "LOCK_UNVERIFIED":
@@ -2000,12 +2132,14 @@ def _summary(decisions, pairs, notices, has_current, lock_summary):
     if len(starts) > 1:
         def verb(pair):
             return "FLEX" if decisions[pair["index"]]["flex"] else "START"
-        def_rule = [pair for pair in starts if decisions[pair["index"]]["basis"] == "DEFENSE_EVIDENCE"]
+        def_rule = [pair for pair in starts if decisions[pair["index"]]["basis"] in RULE_BASES]
         if def_rule:
             def tag(pair):
-                return f" {DEF_RULE_TAG}" if pair in def_rule else ""
+                return f" {_rule_tag(decisions[pair['index']])}" if pair in def_rule else ""
             supported = len(starts) - len(def_rule)
-            why = (f"{len(starts)} lineup changes ({supported} supported, {len(def_rule)} PRELIMINARY from the experimental DEF rule): "
+            source = ("the experimental DEF rule" if all(decisions[pair["index"]]["basis"] == "DEFENSE_EVIDENCE" for pair in def_rule)
+                      else "the experimental DEF/position rules")
+            why = (f"{len(starts)} lineup changes ({supported} supported, {len(def_rule)} PRELIMINARY from {source}): "
                    + "; ".join(f"{verb(pair)} {_name(pair['start'])} over {_name(pair['sit']) if pair['sit'] else 'an empty slot'}{tag(pair)}" for pair in starts) + ".")
         else:
             why = f"{len(starts)} supported lineup changes: " + "; ".join(f"{verb(pair)} {_name(pair['start'])} over {_name(pair['sit']) if pair['sit'] else 'an empty slot'}" for pair in starts) + "."
@@ -2177,6 +2311,17 @@ def _snapshot_decisions(views, decisions, *, consensus_authority, recommendation
             player_id = (defense.get(side) or {}).get("player_id")
             if player_id in result:
                 result[player_id]["defense_recommendation"] = dict(summary)
+    for decision in decisions:
+        position = decision.get("position_recommendation")
+        summary = position_rule.recommendation_summary(position)
+        if summary is None:
+            continue
+        summary["slot"] = decision["slot"]
+        for side in ("current", "alternative"):
+            player_id = (position.get(side) or {}).get("player_id")
+            # A bench player compared with several starters keeps the slot where he is recommended (else the first evaluated slot).
+            if player_id in result and ("position_recommendation" not in result[player_id] or summary["recommended_player_id"] == player_id):
+                result[player_id]["position_recommendation"] = dict(summary)
     return result
 
 
@@ -2211,6 +2356,7 @@ def build_lineup_decision(
     consensus_authority: bool = False,
     projection_action_threshold: Mapping[str, Any] | None = None,
     defense_evidence: Mapping[str, Any] | None = None,
+    position_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the read-only Starting Lineup Decision Intelligence contract for My Team.
 
@@ -2223,7 +2369,9 @@ def build_lineup_decision(
     contract (``id`` and ``points``); without one, projection comparisons are close calls at most.
     ``defense_evidence`` (``{"evidence": read_team_defense view, "schedule_rows": season schedule rows}``) enables the PRELIMINARY
     experimental DEF rule (``services.defense_decision_comparison.recommend_defense``) for a DEF-only slot with no supported basis; when it
-    is None the output is unchanged.
+    is None the output is unchanged. ``position_evidence`` (``{"evidence": services.position_decision_comparison.read_position_evidence view}``)
+    enables the PRELIMINARY experimental same-position rule for dedicated QB/RB/WR/TE slots kept without a supported basis; when it is None
+    the output is unchanged.
     """
     now = now or datetime.now(timezone.utc)
     roster = [dict(row) for row in roster or []]
@@ -2283,6 +2431,8 @@ def build_lineup_decision(
         entries = apply_consensus_ranks(slots, entries, views)
     if defense_evidence is not None and has_current:
         _apply_defense_recommendation(slots, entries, current["by_index"], views, defense_evidence, season=season, week=week, now=now)
+    if position_evidence is not None and has_current:
+        _apply_position_recommendations(slots, entries, current["by_index"], views, position_evidence, season=season, week=week, now=now)
     lineup_ids = {entry["view"]["player_id"] for entry in entries.values() if entry["view"] is not None}
     bench_views = [view for view in views if view["player_id"] is not None and view["player_id"] not in lineup_ids and view["availability"] != "UNAVAILABLE"]
     pairs, moves = _lineup_changes(slots, entries, current["by_index"]) if has_current else ([], [])
@@ -2308,7 +2458,7 @@ def build_lineup_decision(
         "verb": ("FLEX" if slots[pair["index"]]["flex"] else "START") if pair["start"] is not None else "SIT",
         "decision": by_index[pair["index"]]["decision"], "status": by_index[pair["index"]]["status"], "why": by_index[pair["index"]]["why"],
         "decision_confidence": by_index[pair["index"]]["decision_confidence"], "edge": by_index[pair["index"]]["edge"]["value"],
-        **({"evidence_label": DEF_RULE_TAG} if by_index[pair["index"]]["basis"] == "DEFENSE_EVIDENCE" else {}),
+        **({"evidence_label": _rule_tag(by_index[pair["index"]])} if by_index[pair["index"]]["basis"] in RULE_BASES else {}),
     } for pair in pairs]
     lock_summary = _lock_summary(views, decisions, mode=mode, evaluated_at=now)
     summary, attention, decision_list = _summary(decisions, pairs, notices, has_current, lock_summary)
@@ -2335,14 +2485,21 @@ def build_lineup_decision(
 
 
 def provider_projection_players(contract: Mapping[str, Any], roster: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Roster rows whose projections can inform a decision or a projection comparison; empty when no slot has one."""
-    if not any(decision["status"] not in {"NO_ALTERNATIVE", "VACANT", "LOCKED"} for decision in contract.get("slots") or []):
-        return []
+    """Roster rows whose projections can inform a decision or a projection comparison; empty when no slot has one.
+
+    Every player compared by the experimental DEF/position rules is requested too (read-only provider request), so no compared player's
+    forecast sits out only because it was never requested.
+    """
     rows = list(roster or [])
+    compared = {side.get("player_id") for decision in contract.get("slots") or [] for key in ("defense_recommendation", "position_recommendation")
+                for side in [(decision.get(key) or {}).get("current") or {}, *((decision.get(key) or {}).get("alternatives_evaluated") or [])]
+                if side.get("player_id") is not None}
+    if not any(decision["status"] not in {"NO_ALTERNATIVE", "VACANT", "LOCKED"} for decision in contract.get("slots") or []):
+        return [rows[view["row_index"]] for view in contract.get("players") or [] if view["player_id"] in compared and view.get("identity_state") == "RESOLVED"]
     # Benched players withheld only because their kickoff is unverified still need projections for informational comparisons.
     return [rows[view["row_index"]] for view in contract.get("players") or []
             if view["player_id"] is not None and view.get("identity_state") == "RESOLVED"
-            and (view["availability"] != "UNAVAILABLE" or view["availability_reason"] == "LOCK_UNVERIFIED")]
+            and (view["availability"] != "UNAVAILABLE" or view["availability_reason"] == "LOCK_UNVERIFIED" or view["player_id"] in compared)]
 
 
 def legacy_lineup_rows(contract: Mapping[str, Any], roster: Sequence[Mapping[str, Any]]):

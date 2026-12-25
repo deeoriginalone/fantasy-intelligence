@@ -105,7 +105,7 @@ def _same(left: Any, right: Any) -> bool:
 
 
 def _projection_input(comparison: Mapping[str, Any], views: Mapping[str, Mapping[str, Any]], names: Mapping[str, str], *,
-                      season: Any, week: Any, now: datetime) -> dict[str, Any]:
+                      season: Any, week: Any, now: datetime, noun: str = "defenses") -> dict[str, Any]:
     """The weekly projection's lean, or why it sits out; it never blocks the recommendation by itself."""
     projections = {side: (views[side].get("projection") or {}) for side in SIDES}
     texts = {side: (comparison.get(side.lower()) or {}).get("projection_text") or "Unavailable" for side in SIDES}
@@ -147,7 +147,7 @@ def _projection_input(comparison: Mapping[str, Any], views: Mapping[str, Mapping
         if base["delta_range"]:
             range_text = f" (difference range {base['delta_range']['low']:+.2f} to {base['delta_range']['high']:+.2f})"
         return {**base, "state": "OVERLAPPING", "usable": True, "leans": "NONE", "blocker": None,
-                "reason": f"{shown}: ranges overlap{range_text}, so the projection does not order these defenses. {PROJECTION_NOT_OBSERVED}"}
+                "reason": f"{shown}: ranges overlap{range_text}, so the projection does not order these {noun}. {PROJECTION_NOT_OBSERVED}"}
     preferred = comparison.get("preferred")
     if preferred in SIDES:
         delta = comparison.get("projection_delta")
@@ -163,7 +163,7 @@ def _projection_input(comparison: Mapping[str, Any], views: Mapping[str, Mapping
     return sit_out("UNAVAILABLE", "PROJECTION_UNAVAILABLE", " ".join(comparison.get("reasons") or []) or "No usable projection.")
 
 
-def _expert_input(views: Mapping[str, Mapping[str, Any]], names: Mapping[str, str]) -> dict[str, Any]:
+def _expert_input(views: Mapping[str, Mapping[str, Any]], names: Mapping[str, str], *, label_prefix: str = "DEF") -> dict[str, Any]:
     ranks = {side: ((views[side].get("consensus_rank") or {})) for side in SIDES}
     base = {"key": "EXPERT_CONSENSUS", "kind": "EXPERT_RANK", "note": EXPERT_NOT_POINTS,
             "current": ranks["CURRENT"].get("label"), "alternative": ranks["ALTERNATIVE"].get("label"), "rank_gap": None}
@@ -172,7 +172,7 @@ def _expert_input(views: Mapping[str, Mapping[str, Any]], names: Mapping[str, st
         detail = "; ".join(f"{names[side]}: {ranks[side].get('reason') or 'no current-week consensus rank'}" for side in missing)
         return {**base, "state": "UNAVAILABLE", "usable": False, "leans": "NONE", "reason": f"This week's consensus rank is unavailable ({detail}); expert consensus sits out."}
     values = {side: ranks[side]["ecr"] for side in SIDES}
-    labels = {side: ranks[side].get("label") or f"DEF {values[side]:g}" for side in SIDES}
+    labels = {side: ranks[side].get("label") or f"{label_prefix} {values[side]:g}" for side in SIDES}
     shown = f"{names['CURRENT']} {labels['CURRENT']} vs {names['ALTERNATIVE']} {labels['ALTERNATIVE']} this week"
     gap = round(abs(values["CURRENT"] - values["ALTERNATIVE"]), 2)
     base.update(current=labels["CURRENT"], alternative=labels["ALTERNATIVE"], rank_gap=gap)
@@ -183,12 +183,12 @@ def _expert_input(views: Mapping[str, Mapping[str, Any]], names: Mapping[str, st
             "reason": f"Experts rank {names[leans]} higher: {shown} ({gap:g} spots apart; lower is better). {EXPERT_NOT_POINTS}"}
 
 
-def _family(key: str, *, state: str, vote: str | None, reason: str, **extra) -> dict[str, Any]:
-    return {"key": key, "title": FAMILY_TITLES[key], "state": state, "vote": vote, "available": state != "SAT_OUT", "reason": reason,
+def _family(key: str, *, state: str, vote: str | None, reason: str, titles: Mapping[str, str] | None = None, **extra) -> dict[str, Any]:
+    return {"key": key, "title": (titles or FAMILY_TITLES)[key], "state": state, "vote": vote, "available": state != "SAT_OUT", "reason": reason,
             "favoring": {"CURRENT": [], "ALTERNATIVE": []}, **extra}
 
 
-def _forecast_family(projection: Mapping[str, Any], expert: Mapping[str, Any], names: Mapping[str, str]) -> dict[str, Any]:
+def _forecast_family(projection: Mapping[str, Any], expert: Mapping[str, Any], names: Mapping[str, str], *, noun: str = "defenses") -> dict[str, Any]:
     p, e = projection["leans"], expert["leans"]
     inputs = {"projection": projection, "expert_consensus": expert}
     if p in SIDES and e in SIDES and p != e:
@@ -202,7 +202,7 @@ def _forecast_family(projection: Mapping[str, Any], expert: Mapping[str, Any], n
         family = _family("FORECAST", state="VOTE", vote=e, inputs=inputs, reason=f"Experts rank {names[e]} higher; {why}.")
     elif projection["usable"] or expert["usable"]:
         family = _family("FORECAST", state="NO_ORDER", vote=None, inputs=inputs,
-                         reason="Compared and even: neither the projection nor expert consensus orders these defenses, so the forecast family does not vote.")
+                         reason=f"Compared and even: neither the projection nor expert consensus orders these {noun}, so the forecast family does not vote.")
     else:
         family = _family("FORECAST", state="SAT_OUT", vote=None, inputs=inputs,
                          reason="Neither a usable projection nor a consensus rank is available, so the forecast family sits out.")
@@ -329,6 +329,8 @@ def _gate(view: Mapping[str, Any], side: str) -> tuple[str, str] | None:
         return "IDENTITY_UNRESOLVED", f"{name}'s player identity is unresolved."
     if projection.get("blocker") in {"PROJECTION_IDENTITY_CONFLICT", "PROJECTION_TEAM_CONFLICT"}:
         return "IDENTITY_CONFLICT", f"The provider's identity for {name} conflicts with Sleeper."
+    if side == "ALTERNATIVE" and view.get("availability_reason") == "NOT_ACTIVE_ROSTER":
+        return "ALTERNATIVE_NOT_ACTIVE_ROSTER", f"{name} is in a taxi or IR slot (not an active roster spot) and is not compared."
     if lock.get("state") == "LOCKED":
         return "GAME_LOCKED", f"{name}'s game has started; Sleeper locks players at kickoff."
     if lock.get("state") == "BYE" or lock.get("no_game"):
@@ -345,19 +347,9 @@ def _gate(view: Mapping[str, Any], side: str) -> tuple[str, str] | None:
     return None
 
 
-def _evaluate_pair(current: Mapping[str, Any], alternative: Mapping[str, Any], *, defense_evidence, schedule_rows, season: Any, week: Any,
-                   now: datetime) -> dict[str, Any]:
-    """The equal-vote rule for one starter/alternative pair whose hard gates already passed."""
-    names = {"CURRENT": current.get("player") or "Starting defense", "ALTERNATIVE": alternative.get("player") or "Alternative defense"}
-    comparison = compare_projections(current, alternative)
-    if comparison.get("state") == "BLOCKED":  # safety net; the per-defense gates should already have caught this
-        return _withheld((comparison.get("blockers") or ["BLOCKED"])[0], " ".join(comparison.get("reasons") or []), current=current, alternative=alternative)
-    views = {"CURRENT": current, "ALTERNATIVE": alternative}
-    teams = {side: _view_team(views[side]) for side in SIDES}
-    projection = _projection_input(comparison, views, names, season=season, week=week, now=now)
-    expert = _expert_input(views, names)
-    observed, context = _observed_families(defense_evidence, schedule_rows, week=week, teams=teams, names=names)
-    families = [_forecast_family(projection, expert, names), *observed]
+def _decide(families: Sequence[Mapping[str, Any]], names: Mapping[str, str], views: Mapping[str, Mapping[str, Any]], *,
+            family_names: Mapping[str, str] = FAMILY_NAMES, noun: str = "defenses") -> dict[str, Any]:
+    """The shared equal-vote rule: votes, state, wording, supporting/against evidence and the family-level uncertainty notes."""
     votes = {side: sum(1 for family in families if family["vote"] == side) for side in SIDES}
     cast = votes["CURRENT"] + votes["ALTERNATIVE"]
     compared = sum(1 for family in families if family["available"])
@@ -370,7 +362,7 @@ def _evaluate_pair(current: Mapping[str, Any], alternative: Mapping[str, Any], *
     else:
         state, chosen = "KEEP", "CURRENT"
     other = _other(chosen)
-    for_names = {side: _join([FAMILY_NAMES[family["key"]] for family in families if family["vote"] == side]) for side in SIDES}
+    for_names = {side: _join([family_names[family["key"]] for family in families if family["vote"] == side]) for side in SIDES}
     label = "(PRELIMINARY, experimental rule)"
     if state == "CHANGE":
         why = (f"Start {names['ALTERNATIVE']} over {names['CURRENT']} {label}: {votes['ALTERNATIVE']} of {compared} compared "
@@ -384,7 +376,7 @@ def _evaluate_pair(current: Mapping[str, Any], alternative: Mapping[str, Any], *
     elif state == "CLOSE_CALL" and cast:
         why = f"Close call, {names['CURRENT']} stays {label}: the compared evidence families tie {votes['CURRENT']}–{votes['ALTERNATIVE']}, and a tie never changes the lineup."
     elif state == "CLOSE_CALL":
-        why = (f"Close call, {names['CURRENT']} stays {label}: {compared} evidence families were compared and none separated the two defenses "
+        why = (f"Close call, {names['CURRENT']} stays {label}: {compared} evidence families were compared and none separated the two {noun} "
                "(each was even or split), so nothing favors a change.")
     elif compared == 0:
         why = f"Limited evidence, {names['CURRENT']} stays {label}: no evidence family had usable data; at least 2 are required before recommending a change."
@@ -393,8 +385,8 @@ def _evaluate_pair(current: Mapping[str, Any], alternative: Mapping[str, Any], *
                "recommending a change.")
     supporting, against = [], []
     for family in families:
-        supporting.extend(f"{FAMILY_NAMES[family['key']].capitalize()}: {text}" for text in family["favoring"][chosen])
-        against.extend(f"{FAMILY_NAMES[family['key']].capitalize()}: {text}" for text in family["favoring"][other])
+        supporting.extend(f"{family_names[family['key']].capitalize()}: {text}" for text in family["favoring"][chosen])
+        against.extend(f"{family_names[family['key']].capitalize()}: {text}" for text in family["favoring"][other])
     for side in SIDES:
         if views[side].get("availability") == "UNCERTAIN":
             against.append(f"{names[side]} availability is uncertain ({(views[side].get('health') or {}).get('label') or 'unverified'}).")
@@ -404,11 +396,31 @@ def _evaluate_pair(current: Mapping[str, Any], alternative: Mapping[str, Any], *
     uncertainty = []
     if opposing:
         uncertainty.append(f"{len(opposing)} evidence {'family favors' if len(opposing) == 1 else 'families favor'} {names[other]} "
-                           f"({_join([FAMILY_NAMES[family['key']] for family in opposing])}).")
+                           f"({_join([family_names[family['key']] for family in opposing])}).")
     if split:
-        uncertainty.append(f"{len(split)} evidence {'family is' if len(split) == 1 else 'families are'} split ({_join([FAMILY_NAMES[family['key']] for family in split])}).")
+        uncertainty.append(f"{len(split)} evidence {'family is' if len(split) == 1 else 'families are'} split ({_join([family_names[family['key']] for family in split])}).")
     for family in silent:
-        uncertainty.append(f"{FAMILY_NAMES[family['key']].capitalize()} did not vote: {family['reason']}")
+        uncertainty.append(f"{family_names[family['key']].capitalize()} did not vote: {family['reason']}")
+    return {"votes": votes, "cast": cast, "compared": compared, "state": state, "chosen": chosen, "other": other, "why": why,
+            "supporting": supporting, "against": against, "uncertainty": uncertainty}
+
+
+def _evaluate_pair(current: Mapping[str, Any], alternative: Mapping[str, Any], *, defense_evidence, schedule_rows, season: Any, week: Any,
+                   now: datetime) -> dict[str, Any]:
+    """The equal-vote rule for one starter/alternative pair whose hard gates already passed."""
+    names = {"CURRENT": current.get("player") or "Starting defense", "ALTERNATIVE": alternative.get("player") or "Alternative defense"}
+    comparison = compare_projections(current, alternative)
+    if comparison.get("state") == "BLOCKED":  # safety net; the per-defense gates should already have caught this
+        return _withheld((comparison.get("blockers") or ["BLOCKED"])[0], " ".join(comparison.get("reasons") or []), current=current, alternative=alternative)
+    views = {"CURRENT": current, "ALTERNATIVE": alternative}
+    teams = {side: _view_team(views[side]) for side in SIDES}
+    projection = _projection_input(comparison, views, names, season=season, week=week, now=now)
+    expert = _expert_input(views, names)
+    observed, context = _observed_families(defense_evidence, schedule_rows, week=week, teams=teams, names=names)
+    families = [_forecast_family(projection, expert, names), *observed]
+    decision = _decide(families, names, views)
+    votes, cast, compared, state, chosen, other, why = (decision[key] for key in ("votes", "cast", "compared", "state", "chosen", "other", "why"))
+    supporting, against, uncertainty = decision["supporting"], decision["against"], decision["uncertainty"]
     for item in (projection, expert):
         if not item["usable"] and families[0]["state"] != "SAT_OUT":
             uncertainty.append(f"{'Weekly projection' if item is projection else 'Expert consensus'} sat out: {item['reason']}")

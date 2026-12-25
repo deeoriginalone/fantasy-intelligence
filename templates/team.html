@@ -34,7 +34,7 @@
 {% set rank_note = 'same-position ordering, not points' if rank_has_authority else 'context only, no lineup authority' %}
 {% set ld_projection = lineup_decision.projection_comparisons|default([], true) %}
 {% set ld_unresolved = ld_decisions|selectattr('status', 'equalto', 'UNRESOLVED')|list %}
-{% set ld_stable = ld_decisions|selectattr('status', 'equalto', 'STABLE')|rejectattr('basis', 'equalto', 'DEFENSE_EVIDENCE')|list %}
+{% set ld_stable = ld_decisions|selectattr('status', 'equalto', 'STABLE')|rejectattr('basis', 'equalto', 'DEFENSE_EVIDENCE')|rejectattr('basis', 'equalto', 'POSITION_EVIDENCE')|list %}
 {% set ld_locks = lineup_decision.lock_summary|default({}, true) %}
 <style>
 .action-section{border:2px solid var(--team-blue);box-shadow:0 8px 24px rgba(17,52,86,.12)}
@@ -358,6 +358,28 @@ document.addEventListener('DOMContentLoaded', () => {
               {% if defrec.limitations %}<ul>{% for item in defrec.limitations %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
             </details>
           </div>{% endif %}
+          {% set posrec = slot.position_recommendation|default(none) %}
+          {% if posrec and posrec.state|default('NOT_APPLICABLE') not in ('NOT_APPLICABLE', 'NOT_APPLIED') %}
+          <div class="position-recommendation pos-rec-{{ posrec.state|lower|replace('_', '-') }}">
+            <p><strong>{{ posrec.position }} recommendation (PRELIMINARY, experimental rule):</strong> {{ posrec.headline|default('No recommendation', true) }}{% if posrec.state == 'BLOCKED' %} &middot; withheld{% elif posrec.state == 'UNAVAILABLE' %} &middot; unavailable{% elif posrec.state == 'CLOSE_CALL' %} &middot; close call{% elif posrec.state == 'LIMITED' %} &middot; limited evidence{% endif %}</p>
+            <p>{{ posrec.why }}</p>
+            {% if posrec.families %}<p>Family votes: {{ (posrec.current or {}).player|default('Current', true) }} {{ (posrec.votes or {}).CURRENT|default(0) }} &middot; {{ (posrec.alternative or {}).player|default('Alternative', true) }} {{ (posrec.votes or {}).ALTERNATIVE|default(0) }} &middot; {{ posrec.families_compared|default(0) }} of 3 families compared</p>{% endif %}
+            {% if posrec.alternatives_evaluated|default([], true)|length > 1 or posrec.alternatives_gated %}<p><strong>Bench players evaluated:</strong></p><ul>{% for row in posrec.alternatives_evaluated|default([], true) %}<li>{{ row.result }}</li>{% endfor %}{% for row in posrec.alternatives_gated|default([], true) %}<li>{{ row.player }}: not evaluated &middot; {{ row.reason }}</li>{% endfor %}</ul>{% endif %}
+            {% if posrec.supporting %}<p><strong>Supporting evidence:</strong></p><ul>{% for item in posrec.supporting %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+            {% if posrec.against %}<p><strong>Evidence against:</strong></p><ul>{% for item in posrec.against %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+            {% if posrec.uncertainty %}<p><strong>Uncertainty:</strong></p><ul>{% for item in posrec.uncertainty %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+            <details><summary>Evidence families, magnitudes, sample sizes and thresholds</summary>
+              {% for family in posrec.families|default([], true) %}
+                <p><strong>{{ family.title }}</strong> &middot; {{ family.state|replace('_', ' ') }}{% if family.vote %} &middot; votes {{ (posrec.current or {}).player if family.vote == 'CURRENT' else (posrec.alternative or {}).player }}{% endif %}: {{ family.reason }}</p>
+                {% if family.inputs %}<ul>{% for name, item in family.inputs|dictsort %}<li>{{ 'Weekly projection' if name == 'projection' else 'Expert consensus' }} ({{ item.state|replace('_', ' ')|lower }}): {{ item.reason }}{% if item.age_seconds is defined and item.age_seconds is not none and item.age_seconds >= 0 %} Generated {{ item.age_seconds // 3600 }} h {{ '%02d'|format((item.age_seconds % 3600) // 60) }} min {{ '%02d'|format(item.age_seconds % 60) }} s before this view.{% endif %}</li>{% endfor %}</ul>{% endif %}
+                {% if family.details %}<ul>{% for item in family.details %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+              {% endfor %}
+              {% if posrec.selection and posrec.selection.qualifying %}<p>{{ posrec.selection.method }}</p>{% endif %}
+              <p>{{ posrec.rule }}</p>
+              <p>{{ posrec.threshold_text }}</p>
+              {% if posrec.limitations %}<ul>{% for item in posrec.limitations %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+            </details>
+          </div>{% endif %}
         </article>
       {% else %}<p>Recommended starting lineup unavailable{% if lineup_decision.summary %}: {{ ld_summary.why }}{% endif %}</p>{% endfor %}
     </div>
@@ -394,7 +416,7 @@ document.addEventListener('DOMContentLoaded', () => {
     <p class="projection-note">Your starter vs the best eligible alternative, using provider stat lines rescored with your league's Sleeper scoring. Informational only: no validated action threshold exists, so a projected edge never changes your lineup by itself, and consensus rank never overrides it.</p>
     <div class="projection-cards">{% for item in ld_projection[:2] %}{{ projection_card(item) }}{% endfor %}</div>
     {% if ld_projection|length > 2 %}<details class="decision-context"><summary>All {{ ld_projection|length }} projection comparisons</summary><div class="projection-cards">{% for item in ld_projection[2:] %}{{ projection_card(item) }}{% endfor %}</div></details>{% endif %}{% endif %}
-    {% if ld_stable %}<h3>Closest supported calls</h3><ul class="trigger-list">{% for slot in ld_stable[:3] %}<li><strong>{{ slot.slot }}</strong> {{ slot.recommended.player }} over {{ slot.best_alternative.player }} &middot; {% if slot.edge.value.state == 'AVAILABLE' %}edge {{ '%+.2f'|format(slot.edge.value.delta) }}{% else %}consensus {{ slot.recommended.consensus_rank.label }} vs {{ slot.best_alternative.consensus_rank.label }}{% endif %} &middot; {{ slot.decision_confidence.state|replace('_', ' ') }}</li>{% endfor %}</ul>{% endif %}
+    {% if ld_stable %}<h3>Closest supported calls</h3><ul class="trigger-list">{% for slot in ld_stable[:3] %}{% set best_alt = slot.best_alternative %}<li><strong>{{ slot.slot }}</strong> {{ slot.recommended.player }}{% if best_alt and best_alt.player %} over {{ best_alt.player }}{% endif %} &middot; {% if slot.edge.value.state == 'AVAILABLE' %}edge {{ '%+.2f'|format(slot.edge.value.delta) }}{% elif best_alt and best_alt.consensus_rank and best_alt.consensus_rank.label and slot.recommended.consensus_rank and slot.recommended.consensus_rank.label %}consensus {{ slot.recommended.consensus_rank.label }} vs {{ best_alt.consensus_rank.label }}{% else %}no supported comparison player{% endif %} &middot; {{ slot.decision_confidence.state|replace('_', ' ') }}</li>{% endfor %}</ul>{% endif %}
     {% if ld_unresolved %}<p>{{ ld_unresolved|length }} {{ 'slot has' if ld_unresolved|length == 1 else 'slots have' }} eligible alternatives that supported evidence cannot compare ({{ ld_unresolved|map(attribute='slot')|join(', ') }}); your current starter is kept. Comparisons are below.</p>{% endif %}
   </section>
   <section class="primary-section" id="why-these-decisions" aria-labelledby="why-these-decisions-title">
@@ -455,7 +477,8 @@ document.addEventListener('DOMContentLoaded', () => {
     <summary>Advanced Diagnostics{% if additional_evidence.unavailable %}<span id="additional-evidence-summary"> &middot; Additional evidence currently unavailable. {{ additional_evidence.unavailable|length }} unavailable evidence groups</span>{% endif %}</summary>
     {% if additional_evidence.unavailable %}<p>{{ additional_evidence.unavailable|join(', ') }}</p>{% endif %}
     {% include "_team_snapshot.html" %}
-    <details id="player-evidence-diagnostics"><summary>Player-specific evidence</summary>{% for player in starters|default([], true) if player.evidence_gaps %}<p>{{ player.player }} &middot; {{ player.evidence_gaps|join(', ') }}</p>{% endfor %}</details>
+    {% set derived_matchup = namespace(ids=[]) %}{% for decision in lineup_decision.slots|default([], true) %}{% set posrec = decision.position_recommendation|default(none) %}{% if posrec and posrec.families|default([], true)|selectattr('key', 'equalto', 'MATCHUP')|selectattr('available')|list %}{% set derived_matchup.ids = derived_matchup.ids + [(posrec.current or {}).player_id, (posrec.alternative or {}).player_id] %}{% endif %}{% endfor %}
+    <details id="player-evidence-diagnostics"><summary>Player-specific evidence</summary>{% for player in starters|default([], true) if player.evidence_gaps %}<p>{{ player.player }} &middot; {{ player.evidence_gaps|join(', ') }}{% if player.source_player_id in derived_matchup.ids and player.evidence_gaps|select('in', ['MATCHUP_EVIDENCE_UNAVAILABLE', 'MATCHUP_RANK_UNAVAILABLE'])|list %} <span class="derived-matchup-note">(authoritative matchup unavailable; the experimental position rule used a derived raw Full-PPR opponent allowance &mdash; see the {{ player.position }} card)</span>{% endif %}</p>{% endfor %}</details>
     <section aria-labelledby="matchup-signal-title"><h3 id="matchup-signal-title">Matchup Evidence Context</h3>{% set signal_players = lineup_decision.players|default([], true)|selectattr('matchup.signal')|list %}{% if signal_players %}{% for player in signal_players %}<p>{{ player.player }} · {{ player.matchup.signal }} · {{ player.matchup.state }} · Sample {{ player.matchup.sample_games|default('Unavailable', true) }} games · {{ player.matchup.freshness_state }} · Context only</p>{% endfor %}{% else %}<p>Matchup evidence context unavailable.</p>{% endif %}</section>
     {% if lineup_decision.schema_version %}<details id="lineup-decision-method"><summary>Lineup decision method and limits</summary>
       <p>{{ lineup_decision.methodology }}</p>

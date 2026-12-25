@@ -47,6 +47,7 @@ from services.sleeper_snapshots import read_transaction_history
 from services.waiver_market_evidence import build_faab_market_evidence, market_context
 from services.waiver_playoff_push import build_playoff_push, push_candidate_facts
 from services.team_defense_evidence import EVIDENCE_FILE as TEAM_DEFENSE_EVIDENCE_FILE, read_team_defense
+from services.position_decision_comparison import POSITIONS as POSITION_RULE_POSITIONS, read_position_evidence
 from services.waiver_role_evidence import build_role_index, role_coverage_summary, role_evidence
 
 POSITIONS = ("QB", "RB", "WR", "TE", "K", "DEF")
@@ -2774,6 +2775,7 @@ def create_owner_operations_blueprint(
                                                  now=now, mode=context["mode"])
             # Read last: a failed read never affects the queries above. Lock rows stay the week-only read used for kickoff locks.
             defense_input = team_defense_input(cur, context, meta)
+            position_input = team_position_input(conn, context, meta, roster, opportunity_changes, nflverse_records, nflverse_lineage, now)
         finally:
             cur.close(); conn.close()
         # Kickoff locks are schedule-owned; weekly consensus is display-only context with no lineup authority.
@@ -2783,6 +2785,9 @@ def create_owner_operations_blueprint(
         if defense_input is not None:
             # PRELIMINARY experimental DEF rule; it decides only a DEF-only slot the engine kept without a supported basis.
             lineup_inputs["defense_evidence"] = defense_input
+        if position_input is not None:
+            # PRELIMINARY experimental QB/RB/WR/TE rule; it decides only dedicated slots the engine kept without a supported basis.
+            lineup_inputs["position_evidence"] = position_input
         lineup_decision = build_lineup_decision(roster, **lineup_inputs)
         provider_projections = team_provider_projections(context, roster, meta, league_settings, lineup_decision)
         if provider_projections is not None:
@@ -2815,6 +2820,65 @@ def create_owner_operations_blueprint(
         except Exception:
             current_app.logger.exception("Stored team-defense statistics could not be read for the experimental DEF rule")
             return {"evidence": {"currency": "UNAVAILABLE", "reason": "Stored team-defense statistics could not be read."}, "schedule_rows": []}
+
+    def team_position_identities(roster, meta, opportunity_changes, nflverse_records, nflverse_lineage):
+        """Sleeper→GSIS identities for rostered QB/RB/WR/TE: the My Team crosswalk first, then (only for players it leaves unresolved) the same
+        DynastyProcess sleeper_id→gsis_id path Waivers uses (attach_waiver_opportunity_identity). Never name-matched; read-only."""
+        skill = {str(player.get("source_player_id")): player for player in roster or []
+                 if str(player.get("position") or "").upper() in POSITION_RULE_POSITIONS and player.get("source_player_id")}
+        subjects = {}
+        for item in (opportunity_changes or {}).get("players") or []:
+            player_id = str(item.get("source_player_id") or "")
+            gsis = item.get("opportunity_player_id")
+            if player_id in skill and isinstance(gsis, str) and gsis.strip():
+                subjects[player_id] = {"gsis_id": gsis.strip(), "identity_state": "RESOLVED", "method": "sleeper_crosswalk", "blockers": []}
+        pending = [player_id for player_id in skill if player_id not in subjects]
+        if pending:
+            catalog = meta.get("sleeper_catalog") if isinstance(meta.get("sleeper_catalog"), dict) else {}
+            identity_source = current_app.config.get("DYNASTYPROCESS_IDENTITY_SOURCE")
+            if identity_source is None and not current_app.testing:
+                try:
+                    identity_source = acquire_dynastyprocess_identity_source()
+                except Exception:  # noqa: BLE001 - crosswalk-resolved players keep their evidence; only the pending players stay unresolved
+                    current_app.logger.exception("DynastyProcess identity source unavailable for the experimental position rule")
+                    identity_source = None
+            try:
+                identified = attach_waiver_opportunity_identity([{"player_id": player_id} for player_id in pending], catalog, nflverse_records,
+                                                                nflverse_lineage, identity_source=identity_source)
+            except Exception:  # noqa: BLE001 - same isolation: pending players fall through to UNRESOLVED below
+                current_app.logger.exception("Pending My Team identities could not be resolved for the experimental position rule")
+                identified = []
+            for item in identified:
+                player_id = str(item.get("player_id"))
+                if item.get("opportunity_identity_state") == "RESOLVED" and item.get("opportunity_player_id"):
+                    subjects[player_id] = {"gsis_id": item["opportunity_player_id"], "identity_state": "RESOLVED",
+                                           "method": item.get("opportunity_identity_method") or "crosswalk", "blockers": []}
+                else:
+                    subjects[player_id] = {"gsis_id": None, "identity_state": item.get("opportunity_identity_state") or "UNRESOLVED", "method": None,
+                                           "blockers": list(item.get("opportunity_identity_blockers") or ["GSIS_IDENTITY_MISSING"])}
+        for player_id in skill:
+            subjects.setdefault(player_id, {"gsis_id": None, "identity_state": "UNRESOLVED", "method": None, "blockers": ["GSIS_IDENTITY_MISSING"]})
+        return subjects
+
+    def team_position_input(conn, context, meta, roster, opportunity_changes, nflverse_records, nflverse_lineage, now):
+        """Stored nflverse usage and points-allowed rows for the experimental QB/RB/WR/TE rule (SELECT only; never fetched or written).
+
+        None outside LIVE mode and in tests unless injected, so the lineup decision is unchanged; a failed read is logged and fails closed to
+        UNAVAILABLE evidence: the observed families sit out (fewer than 2 families compared = LIMITED, keep the starter).
+        """
+        if context["mode"] != "LIVE":
+            return None
+        injected = current_app.config.get("TEAM_POSITION_RECOMMENDATION_EVIDENCE")
+        if injected is not None:
+            return injected
+        if current_app.testing and not current_app.config.get("TEAM_POSITION_EVIDENCE_READ_ENABLED"):
+            return None
+        try:
+            subjects = team_position_identities(roster, meta, opportunity_changes, nflverse_records, nflverse_lineage)
+            return {"evidence": read_position_evidence(conn, season=meta.get("season"), week=meta.get("week"), subjects=subjects, now=now)}
+        except Exception:
+            current_app.logger.exception("Stored player usage could not be read for the experimental position rule")
+            return {"evidence": {"state": "UNAVAILABLE", "reason": "Stored player usage could not be read.", "players": {}, "allowed": {"state": "UNAVAILABLE"}}}
 
     def team_schedule_rows(cur, context, meta):
         """This week's automated schedule rows for kickoff locks; a failed read leaves every lock unverified."""

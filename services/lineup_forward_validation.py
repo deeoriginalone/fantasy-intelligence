@@ -254,6 +254,8 @@ def review_lineup_snapshots(snapshots: Sequence[Mapping[str, Any]] | None, *, ac
             "game": game, "actual": {**actual, "source": ACTUALS_SOURCE}, "projection_difference": difference,
             **({"slot_basis": output.get("slot_basis"), "defense_recommendation": output["defense_recommendation"]}
                if isinstance(output.get("defense_recommendation"), Mapping) else {}),
+            **({"slot_basis": output.get("slot_basis"), "position_recommendation": output["position_recommendation"]}
+               if isinstance(output.get("position_recommendation"), Mapping) else {}),
         })
     counts = Counter(row["actual"]["state"] for row in rows)
     if not rows:

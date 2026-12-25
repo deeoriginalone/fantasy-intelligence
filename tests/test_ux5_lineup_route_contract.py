@@ -433,3 +433,20 @@ def test_recommended_bench_is_roster_minus_recommended_starter_ids():
     assert all(item["source_player_id"] != "p1" for item in bench)
     assert bench[0]["decision"] == "SIT"
     assert bench[1]["decision"] == "MONITOR"
+
+
+@pytest.mark.parametrize("edge_available", [True, False])
+def test_closest_supported_calls_guard_a_stable_slot_without_best_alternative(edge_available):
+    import copy
+    import re
+    lineup = copy.deepcopy(team_lineup_decision())
+    slot = next(item for item in lineup["slots"] if item["slot"] == "RB1")
+    slot.update(status="STABLE", best_alternative=None, decision_confidence={"state": "PRELIMINARY"})
+    slot["edge"]["value"] = ({"state": "AVAILABLE", "delta": 1.25} if edge_available else {"state": "UNAVAILABLE", "delta": None, "reason": "No supported comparison player."})
+    lineup["decision_list"].append(slot)  # the page reads STABLE calls from decision_list
+    html = render_team_page(lineup_decision=lineup, lineup_reconciliation=lineup_reconciliation_view(lineup))
+    item = re.search(r"<h3>Closest supported calls</h3><ul class=\"trigger-list\"><li><strong>RB1</strong>(.*?)</li>", html, re.S)
+    assert item is not None
+    text = item.group(1)
+    assert " over " not in text and not re.search(r"over\s*&middot;", text) and " vs  " not in text
+    assert ("edge +1.25" in text) if edge_available else ("no supported comparison player" in text and "consensus" not in text)
