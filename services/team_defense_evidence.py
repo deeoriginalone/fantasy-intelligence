@@ -253,6 +253,10 @@ def _schedule_games(schedule_rows: Sequence[Mapping[str, Any]] | None) -> dict[t
     return games
 
 
+# Public name for other read-only consumers (My Team DEF rule); same function, unchanged behavior.
+schedule_games = _schedule_games
+
+
 def _time_text(value: Any) -> str | None:
     stamp = utc_datetime(value)
     return kickoff_display(stamp) if stamp else None

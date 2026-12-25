@@ -2772,22 +2772,49 @@ def create_owner_operations_blueprint(
             )
             game_locks = build_roster_game_locks(roster, schedule_rows=team_schedule_rows(cur, context, meta), season=meta.get("season"), week=meta.get("week"),
                                                  now=now, mode=context["mode"])
+            # Read last: a failed read never affects the queries above. Lock rows stay the week-only read used for kickoff locks.
+            defense_input = team_defense_input(cur, context, meta)
         finally:
             cur.close(); conn.close()
         # Kickoff locks are schedule-owned; weekly consensus is display-only context with no lineup authority.
         lineup_inputs = dict(league_settings=league_settings, team_health=team_health, mode=context["mode"], season=meta.get("season"), week=meta.get("week"), opportunity=opportunity_changes,
                              consensus_ranks=team_consensus_rankings(context, meta), game_locks=game_locks, scoring_settings=league_payload.get("scoring_settings"),
                              consensus_authority=False, now=now)
+        if defense_input is not None:
+            # PRELIMINARY experimental DEF rule; it decides only a DEF-only slot the engine kept without a supported basis.
+            lineup_inputs["defense_evidence"] = defense_input
         lineup_decision = build_lineup_decision(roster, **lineup_inputs)
         provider_projections = team_provider_projections(context, roster, meta, league_settings, lineup_decision)
         if provider_projections is not None:
-            # Provider projections are informational context; the second pass cannot change selection.
+            # Provider projections are informational for every other slot. With defense evidence supplied, this second pass can change the DEF
+            # slot: the PRELIMINARY experimental DEF rule uses the projection as one input of its forecast family.
             lineup_decision = build_lineup_decision(roster, provider_projections=provider_projections, **lineup_inputs)
         return {
             "context": context, "roster": roster, "meta": meta, "league_settings": league_settings, "team_needs": team_needs, "needs": needs,
             "team_health": team_health, "preliminary_matchup_context": preliminary_matchup_context, "opportunity_view": opportunity_view,
             "opportunity_changes": opportunity_changes, "lineup_decision": lineup_decision,
         }
+
+    def team_defense_input(cur, context, meta):
+        """Stored nflverse team-defense statistics for the experimental DEF rule (read-only; never fetched or written here).
+
+        None outside LIVE mode or when no evidence file is configured (tests), so the lineup decision is unchanged; a failed read is logged and
+        fails closed to UNAVAILABLE evidence: the observed families sit out (fewer than 2 families compared = LIMITED, keep the starter).
+        """
+        if context["mode"] != "LIVE":
+            return None
+        injected = current_app.config.get("TEAM_DEFENSE_RECOMMENDATION_EVIDENCE")
+        if injected is not None:
+            return injected
+        defense_path = current_app.config.get("TEAM_DEFENSE_EVIDENCE_PATH") or (None if current_app.testing else f"{current_app.instance_path}/{TEAM_DEFENSE_EVIDENCE_FILE}")
+        if not defense_path:
+            return None
+        try:
+            season_rows = read_season_game_results(cur, meta.get("season"))
+            return {"evidence": read_team_defense(defense_path, season=meta.get("season"), schedule_rows=season_rows), "schedule_rows": season_rows}
+        except Exception:
+            current_app.logger.exception("Stored team-defense statistics could not be read for the experimental DEF rule")
+            return {"evidence": {"currency": "UNAVAILABLE", "reason": "Stored team-defense statistics could not be read."}, "schedule_rows": []}
 
     def team_schedule_rows(cur, context, meta):
         """This week's automated schedule rows for kickoff locks; a failed read leaves every lock unverified."""

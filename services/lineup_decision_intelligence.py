@@ -15,6 +15,7 @@ evidence in its own field and never selects, orders, or changes confidence. No l
 """
 from __future__ import annotations
 
+import logging
 import math
 from collections import Counter
 from datetime import datetime, timezone
@@ -39,9 +40,13 @@ from services.lineup_projection import (
     workload_summary,
 )
 from services.team_health import normalize_health
+from services.defense_decision_comparison import recommend_defense, recommendation_summary, unavailable_recommendation
 from services.weekly_lineup_intelligence import STARTER_SLOTS, confidence as evidence_completeness
 
 SCHEMA_VERSION = "lineup-decision.v1"
+logger = logging.getLogger(__name__)
+DEF_RULE_STATUS_LABEL = "Preliminary change (experimental DEF rule)"
+DEF_RULE_TAG = "(PRELIMINARY, experimental)"
 VALUE_BASIS = "REPOSITORY_WEEKLY_SCORE"
 VALUE_UNIT = "weekly value points"
 VALUE_DEFINITION = "Repository Weekly Score: season projection / 17, adjusted by the matchup modifier and health multiplier."
@@ -91,6 +96,7 @@ DRIVER_LABELS = {
     "OPPORTUNITY_SUPPORTED": "Opportunity-supported (informational)",
     "MULTI_FACTOR": "Multi-factor",
     "REDUCED_SCOPE": "Reduced scope: evidence incomplete",
+    "DEFENSE_EVIDENCE_DRIVEN": "Defense evidence (PRELIMINARY experimental equal-vote rule)",
 }
 PINNED_LOCK_STATES = ("LOCKED", "LOCK_UNVERIFIED")
 NOT_COMPARABLE_REASONS = {"BYE", "HEALTH", "GAME_LOCKED", "IDENTITY_UNRESOLVED"}
@@ -1385,6 +1391,8 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
         status = "CHANGE"
     elif rec["availability"] == "UNCERTAIN" and rec.get("availability_scope") == "PLAYER":
         status = "AVAILABILITY_WATCH"
+    elif basis == "DEFENSE_EVIDENCE":
+        status = "STABLE"
     elif not alternatives:
         status = "NO_ALTERNATIVE"
     elif _value_of(rec) is not None and best is not None and _value_of(rec) > _value_of(best):
@@ -1425,6 +1433,8 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
         elif basis == "SUPPORTED_VALUE" and value_edge["state"] == "AVAILABLE" and value_edge["delta"] > 0:
             more, notes, matchup_decided = _value_drivers(rec, counterpart)
             drivers.extend(more)
+        elif basis == "DEFENSE_EVIDENCE":
+            drivers.append("DEFENSE_EVIDENCE_DRIVEN")
         elif rank_used:
             drivers.append("CONSENSUS_RANK_DRIVEN")
         elif rec is not None and not alternatives:
@@ -1433,7 +1443,7 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
             drivers.append("REDUCED_SCOPE")
     drivers = list(dict.fromkeys(drivers))
     decision = "MONITOR" if rec is None or rec["availability"] != "AVAILABLE" else "FLEX" if slot["flex"] else "START"
-    why = _why(status=status, basis=basis, slot=label, rec=rec, current=current_view, counterpart=counterpart, unranked=unranked, candidates=entry["candidates"], value_edge=value_edge, notes=notes,
+    why = entry["defense_recommendation"]["why"] if basis == "DEFENSE_EVIDENCE" else _why(status=status, basis=basis, slot=label, rec=rec, current=current_view, counterpart=counterpart, unranked=unranked, candidates=entry["candidates"], value_edge=value_edge, notes=notes,
                outgoing=outgoing, current_gain=current_gain, unidentified=unidentified, moved_from=moved_from, via=entry.get("via"), rank_edge=rank_edge, rank_gain=rank_gain, rank_decided=rank_used,
                rank_tie=bool(entry.get("rank_tie")), lock_options=lock_options)
     if moved_from and basis != "CURRENT_KEPT":
@@ -1448,7 +1458,8 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
                                                       or (rec["availability"] == "UNCERTAIN" and rec.get("availability_scope") == "PLAYER"
                                                           and rec.get("availability_reason") == "HEALTH"))
     requires_attention = lock_attention or (status in ATTENTION_ORDER and status != "LOCK_UNVERIFIED")
-    attention_reasons = [STATUS_LABELS[status]] if requires_attention else []
+    status_label = DEF_RULE_STATUS_LABEL if basis == "DEFENSE_EVIDENCE" and status == "CHANGE" else STATUS_LABELS[status]
+    attention_reasons = [status_label] if requires_attention else []
     if rec is not None and rec["availability"] == "UNCERTAIN" and rec.get("availability_scope") == "PLAYER" and status not in {"AVAILABILITY_WATCH", "LOCKED"}:
         attention_reasons.append(f"{_name(rec)}: {rec['health']['label']}")
     advantages, disadvantages = _balance(rec, counterpart, value_edge, provider_edge, rank_edge if rank_path else None) if rec is not None and counterpart is not None else ([], [])
@@ -1478,9 +1489,9 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
     comparison["brief"] = comparison_brief(comparison)
     if any((view or {}).get("projection", {}).get("value_range") for view in (starter, alternative)):
         evidence_used.append({"domain": "LEAGUE_SCORED_PROJECTION", "source": PROJECTION_SOURCE, "evidence_level": "PRELIMINARY", "used_for": "CONTEXT_ONLY"})
-    return {
+    output = {
         "slot": label, "index": slot["index"], "code": slot["code"], "eligible_positions": slot["eligible_positions"], "flex": slot["flex"],
-        "status": status, "status_label": STATUS_LABELS[status], "requires_attention": requires_attention, "attention_reasons": attention_reasons,
+        "status": status, "status_label": status_label, "requires_attention": requires_attention, "attention_reasons": attention_reasons,
         "decision": decision, "basis": basis, "moved_from": moved_from,
         "recommended": rec, "current": current_view, "changed": status in {"CHANGE", "REPLACEMENT_REQUIRED"} and rec is not None and has_current,
         "best_alternative": best_ranked if rank_path else best, "counterpart": counterpart, "outgoing": outgoing, "current_gain": current_gain, "rank_gain": rank_gain,
@@ -1507,6 +1518,92 @@ def _slot_decision(slot, entry, *, current_view, paired_sit, bench, slot_contrac
                            | {view["lock"]["blocker"] for view in lock_subjects if status == "LOCK_UNVERIFIED" and (view.get("lock") or {}).get("blocker")}
                            | ({"PLAYER_IDENTITY_UNRESOLVED"} if status == "BLOCKED" else set())),
     }
+    defense = entry.get("defense_recommendation")
+    if defense is not None:
+        _attach_defense_recommendation(output, defense)
+    return output
+
+
+def _defense_only(slot):
+    return set(slot.get("eligible_positions") or []) == {"DEF"}
+
+
+def _apply_defense_recommendation(slots, entries, current_by_index, views, defense_input, *, season, week, now):
+    """PRELIMINARY experimental DEF rule: decides a DEF-only slot only when the engine kept its starter without any supported basis.
+
+    It runs only when the lineup has exactly one DEF-only slot. Every other rostered DEF on the bench is evaluated against the starter. A supported,
+    pinned, or otherwise decided slot is never overridden (NOT_APPLIED, neutral wording). An evaluation error is logged and fails closed to an
+    UNAVAILABLE recommendation; the engine's own slot decision then stands.
+    """
+    defense_input = defense_input if isinstance(defense_input, Mapping) else {}
+    def_slots = [slot for slot in slots if _defense_only(slot) and entries.get(slot["index"]) is not None]
+    if len(def_slots) != 1:
+        for slot in def_slots:
+            reason = (f"No experimental DEF recommendation: the rule applies only when the lineup has exactly one DEF-only slot "
+                      f"(this lineup has {len(def_slots)}).")
+            entries[slot["index"]] = {**entries[slot["index"]], "defense_recommendation": {**unavailable_recommendation(), "state": "NOT_APPLIED",
+                                                                                            "why": reason, "reason": reason, "applied": False}}
+        return
+    slot = def_slots[0]
+    index = slot["index"]
+    entry = entries[index]
+    current_view = current_by_index.get(index)
+    roster_ids = [view["player_id"] for view in views if view["player_id"] is not None]
+    lineup_ids = {item["view"]["player_id"] for item in entries.values() if item["view"] is not None}
+    bench_defs = [view for view in views if view["player_id"] is not None and view["player_id"] not in lineup_ids and view is not current_view
+                  and view["position"] == "DEF"]
+    try:
+        playable = [view for view in bench_defs if view["availability"] != "UNAVAILABLE" and (view.get("lock") or {}).get("state") == "OPEN"]
+        best, _ = best_projection_alternative(playable)
+        rest = sorted((view for view in bench_defs if view is not best), key=lambda view: (_rank_of(view) is None, _rank_of(view) or 0, str(view["player_id"])))
+        alternatives = ([best] if best is not None else []) + rest
+        recommendation = recommend_defense(current_view, alternatives, defense_evidence=defense_input.get("evidence"),
+                                           schedule_rows=defense_input.get("schedule_rows"), season=season, week=week, now=now, roster_player_ids=roster_ids)
+    except Exception:  # noqa: BLE001 - fail closed: the engine's own decision stands
+        logger.exception("Experimental DEF recommendation could not be evaluated for slot %s", slot.get("slot"))
+        entries[index] = {**entry, "defense_recommendation": {**unavailable_recommendation(), "applied": False}}
+        return
+    decided = entry["basis"] == "CURRENT_KEPT" and current_view is not None and entry["view"] is current_view
+    if not decided and recommendation["state"] in {"CHANGE", "KEEP", "CLOSE_CALL", "LIMITED"}:
+        reason = (f"No experimental DEF recommendation: the lineup engine already decided this slot ({entry['basis'].replace('_', ' ').lower()}), "
+                  "so the experimental rule does not override it.")
+        recommendation = {**recommendation, "state": "NOT_APPLIED", "action": "NONE", "headline": None, "recommended": None, "other": None,
+                          "why": reason, "reason": reason}
+    applied = decided and recommendation["state"] in {"CHANGE", "KEEP", "CLOSE_CALL"}
+    recommendation = {**recommendation, "applied": applied}
+    if applied and recommendation["state"] == "CHANGE":
+        chosen = (recommendation.get("recommended") or {}).get("player_id")
+        alternative = next(view for view in bench_defs if view["player_id"] == chosen)
+        entries[index] = {"view": alternative, "basis": "DEFENSE_EVIDENCE", "candidates": [], "via": {}, "defense_recommendation": recommendation}
+    elif applied:
+        entries[index] = {**entry, "basis": "DEFENSE_EVIDENCE", "defense_recommendation": recommendation}
+    else:
+        entries[index] = {**entry, "defense_recommendation": recommendation}
+
+
+def _attach_defense_recommendation(output, recommendation):
+    """The slot's why and status label are set at creation (engine notes preserved); this adds the recommendation and its confidence context."""
+    output["defense_recommendation"] = recommendation
+    if output["basis"] != "DEFENSE_EVIDENCE":
+        if recommendation.get("state") in {"CLOSE_CALL", "LIMITED"}:
+            output["why"] = f"{output['why']} Experimental DEF rule (PRELIMINARY): {recommendation['why']}"
+        elif recommendation.get("state") in {"BLOCKED", "UNAVAILABLE"}:
+            output["why"] = f"{output['why']} {recommendation['why']}"
+        return
+    reason = ("Experimental equal-vote DEF rule over three evidence families (forecast, recent trend, opponent matchup); not a validated "
+              "prediction model, so the call is preliminary.")
+    if recommendation.get("state") == "CLOSE_CALL":
+        starter = (recommendation.get("recommended") or {}).get("player") or "the starter"
+        votes = recommendation.get("votes")
+        if votes is None:  # tied qualifying alternatives: per-alternative votes live in alternatives_evaluated
+            detail = "qualifying alternatives tied"
+        else:
+            detail = (f"{recommendation.get('families_compared')} families compared, votes {votes.get('ALTERNATIVE', 0)}–{votes.get('CURRENT', 0)} "
+                      "for the alternative")
+        reason = f"Close call under the experimental DEF rule: {detail}; keeping {starter}. {reason}"
+    output["decision_confidence"] = {"state": "PRELIMINARY", "reason": reason}
+    output["evidence_used"].append({"domain": "DEFENSE_EVIDENCE", "source": "my_team.def_recommendation.v1 (projection, expert consensus, nflverse team statistics)",
+                                    "evidence_level": "PRELIMINARY", "used_for": "DECISION"})
 
 
 def _value_basis(views, scoring):
@@ -1646,6 +1743,9 @@ def _confidence_summary(decisions):
     if "DEGRADED" in states:
         return {"state": "DEGRADED", "reason": f"{states.count('DEGRADED')} of {len(contested)} contested slot(s) carry availability or comparability limits."}
     if "PRELIMINARY" in states:
+        if any(decision["basis"] == "DEFENSE_EVIDENCE" for decision in contested):
+            return {"state": "PRELIMINARY", "reason": "Contested slots are supported by preliminary evidence (weekly values, this week's consensus ranks, or the "
+                                                      "experimental DEF evidence rule); no validated certainty model exists."}
         return {"state": "PRELIMINARY", "reason": "Contested slots are supported by preliminary evidence (weekly values or this week's consensus ranks); no validated certainty model exists."}
     if all(state == "ESTABLISHED" for state in states):
         return {"state": "ESTABLISHED", "reason": "Contested slots are decided by verified eligibility and availability."}
@@ -1890,6 +1990,8 @@ def _summary(decisions, pairs, notices, has_current, lock_summary):
         verb = "FLEX" if first["flex"] else "START"
         sit = next((pair["sit"] for pair in starts if pair["index"] == first["index"]), None)
         action = f"{verb} {_name(first['recommended'])}" + (f" over {_name(sit)}" if sit is not None else f" at {first['slot']}")
+        if first["basis"] == "DEFENSE_EVIDENCE":
+            action += f" {DEF_RULE_TAG}"
     else:
         action = f"Monitor {_name(first['recommended'])} ({first['recommended']['health']['label']}) before kickoff"
     if first is not None and first["status"] != "LOCK_UNVERIFIED":
@@ -1898,7 +2000,15 @@ def _summary(decisions, pairs, notices, has_current, lock_summary):
     if len(starts) > 1:
         def verb(pair):
             return "FLEX" if decisions[pair["index"]]["flex"] else "START"
-        why = f"{len(starts)} supported lineup changes: " + "; ".join(f"{verb(pair)} {_name(pair['start'])} over {_name(pair['sit']) if pair['sit'] else 'an empty slot'}" for pair in starts) + "."
+        def_rule = [pair for pair in starts if decisions[pair["index"]]["basis"] == "DEFENSE_EVIDENCE"]
+        if def_rule:
+            def tag(pair):
+                return f" {DEF_RULE_TAG}" if pair in def_rule else ""
+            supported = len(starts) - len(def_rule)
+            why = (f"{len(starts)} lineup changes ({supported} supported, {len(def_rule)} PRELIMINARY from the experimental DEF rule): "
+                   + "; ".join(f"{verb(pair)} {_name(pair['start'])} over {_name(pair['sit']) if pair['sit'] else 'an empty slot'}{tag(pair)}" for pair in starts) + ".")
+        else:
+            why = f"{len(starts)} supported lineup changes: " + "; ".join(f"{verb(pair)} {_name(pair['start'])} over {_name(pair['sit']) if pair['sit'] else 'an empty slot'}" for pair in starts) + "."
     elif first is not None:
         why = first["why"]
     elif reviews:
@@ -2057,6 +2167,16 @@ def _snapshot_decisions(views, decisions, *, consensus_authority, recommendation
     for view in views:
         if view.get("player_id") in result:
             result[view["player_id"]]["missing_evidence"] = _missing_evidence([view], consensus_authority=consensus_authority)
+    for decision in decisions:
+        defense = decision.get("defense_recommendation")
+        summary = recommendation_summary(defense)
+        if summary is None:
+            continue
+        summary["slot"] = decision["slot"]
+        for side in ("current", "alternative"):
+            player_id = (defense.get(side) or {}).get("player_id")
+            if player_id in result:
+                result[player_id]["defense_recommendation"] = dict(summary)
     return result
 
 
@@ -2090,6 +2210,7 @@ def build_lineup_decision(
     scoring_settings: Mapping[str, Any] | None = None,
     consensus_authority: bool = False,
     projection_action_threshold: Mapping[str, Any] | None = None,
+    defense_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the read-only Starting Lineup Decision Intelligence contract for My Team.
 
@@ -2100,6 +2221,9 @@ def build_lineup_decision(
     context and orders same-position players without weekly values only when
     ``consensus_authority`` is True. ``projection_action_threshold`` must be an approved threshold
     contract (``id`` and ``points``); without one, projection comparisons are close calls at most.
+    ``defense_evidence`` (``{"evidence": read_team_defense view, "schedule_rows": season schedule rows}``) enables the PRELIMINARY
+    experimental DEF rule (``services.defense_decision_comparison.recommend_defense``) for a DEF-only slot with no supported basis; when it
+    is None the output is unchanged.
     """
     now = now or datetime.now(timezone.utc)
     roster = [dict(row) for row in roster or []]
@@ -2157,6 +2281,8 @@ def build_lineup_decision(
     entries.update({index: {"view": view, "basis": view["lock"]["state"], "candidates": [], "via": {}} for index, view in pinned.items()})
     if consensus_authority and consensus_basis["state"] in {"AVAILABLE", "PARTIAL"}:
         entries = apply_consensus_ranks(slots, entries, views)
+    if defense_evidence is not None and has_current:
+        _apply_defense_recommendation(slots, entries, current["by_index"], views, defense_evidence, season=season, week=week, now=now)
     lineup_ids = {entry["view"]["player_id"] for entry in entries.values() if entry["view"] is not None}
     bench_views = [view for view in views if view["player_id"] is not None and view["player_id"] not in lineup_ids and view["availability"] != "UNAVAILABLE"]
     pairs, moves = _lineup_changes(slots, entries, current["by_index"]) if has_current else ([], [])
@@ -2182,6 +2308,7 @@ def build_lineup_decision(
         "verb": ("FLEX" if slots[pair["index"]]["flex"] else "START") if pair["start"] is not None else "SIT",
         "decision": by_index[pair["index"]]["decision"], "status": by_index[pair["index"]]["status"], "why": by_index[pair["index"]]["why"],
         "decision_confidence": by_index[pair["index"]]["decision_confidence"], "edge": by_index[pair["index"]]["edge"]["value"],
+        **({"evidence_label": DEF_RULE_TAG} if by_index[pair["index"]]["basis"] == "DEFENSE_EVIDENCE" else {}),
     } for pair in pairs]
     lock_summary = _lock_summary(views, decisions, mode=mode, evaluated_at=now)
     summary, attention, decision_list = _summary(decisions, pairs, notices, has_current, lock_summary)
@@ -2265,6 +2392,7 @@ def lineup_reconciliation_view(contract: Mapping[str, Any]) -> dict[str, Any]:
         "slot": change["slot"], "current": (change["sit"] or {}).get("player"), "current_id": (change["sit"] or {}).get("player_id"),
         "recommended": change["start"]["player"], "recommended_id": change["start"]["player_id"], "authority": change["decision"],
         "reason": change["why"], "recommended_player": change["start"], "watch_item": None, "confidence": None,
+        **({"evidence_label": change["evidence_label"]} if change.get("evidence_label") else {}),
     } for change in contract.get("changes") or [] if change["start"] is not None]
     return {"state": "AVAILABLE", "blocker": None, "current": list(current.get("slots") or []), "recommended": list(contract.get("recommended_lineup") or []),
             "changes": changes, "changed_recommended": [change["recommended_player"] for change in changes]}

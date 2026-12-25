@@ -645,6 +645,9 @@ def build_forward_validation_snapshots(views: Sequence[Mapping[str, Any]], decis
                                   "game_lock": lock.get("contract_id"), "league_scored_projection": LEAGUE_SCORING_CONTRACT_ID,
                                   "weekly_score": weekly.get("contract_id")},
         }
+        if decision.get("defense_recommendation") is not None:
+            # Additive, present only when the experimental DEF rule evaluated this player's slot (PRELIMINARY; tracked for post-week review).
+            output["defense_recommendation"] = dict(decision["defense_recommendation"])
         evidence_state = {"PRELIMINARY": "AVAILABLE", "DEGRADED": "INSUFFICIENT_EVIDENCE", "BLOCKED": "BLOCKED", "STALE": "STALE"}.get(projection.get("evidence_state"), "UNAVAILABLE")
         blockers = [*(projection.get("blockers") or []), *([value["blocker"]] if value.get("blocker") else [])]
         try:
