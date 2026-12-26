@@ -5,11 +5,12 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from jinja2 import Environment, FileSystemLoader
 
 from services.team_codes import CANONICAL_TEAMS
 from services.team_defense_evidence import POINTS_ALLOWED_MISSING, STAT_FIELDS
-from services.waiver_playoff_push import ACTION_STATES, DEFENSE_STATS_MISSING, build_playoff_push, push_candidate_facts, waiver_deadline
+from services.waiver_playoff_push import ACTION_STATES, DEFENSE_STATS_MISSING, _hold_outcomes, build_playoff_push, push_candidate_facts, waiver_deadline
 from tests.test_waiver_roster_decision import WEEK, candidate, decide, player, rank, rollover_rankings, ros
 
 LEAGUE = {"settings": {"playoff_week_start": WEEK + 1, "playoff_teams": 6, "playoff_round_type": 0}}
@@ -70,6 +71,22 @@ def rollover_push(decision_rankings=None, **overrides):
     return decision, build_playoff_push(**args)
 
 
+def kicker_push(*, current_ros=2, alternative_ros=9, this_week=None, capacity=1, scoring_settings=None):
+    roster = [player("cam-k", "K", "JAC", index=0)]
+    candidates = [candidate("free-k", "K", "SEA")]
+    rest = {"cam-k": ros("K", current_ros), "free-k": ros("K", alternative_ros)}
+    decision = decide(roster, candidates, slots=("K",), this_week=this_week, rest_of_season=rest, capacity=capacity)
+    owner = [{**ROSTERS[0], "players": ["cam-k"]}, *ROSTERS[1:]]
+    schedule = [{"week": week, "home_team": "JAC", "away_team": "TEN"} for week in range(WEEK, WEEK + 4)]
+    schedule += [{"week": week, "home_team": "SEA", "away_team": "LAR"} for week in range(WEEK, WEEK + 4)]
+    this_week_rows = dict(this_week or {})
+    rankings = {"horizons": {"this_week": {"state": "AVAILABLE" if this_week else "UNAVAILABLE", "max_age_seconds": 172800, "ranks": this_week_rows}}}
+    league = {**LEAGUE, "scoring_settings": scoring_settings or {}}
+    push = build_playoff_push(decision=decision, league=league, users=USERS, rosters=owner, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=schedule, roster=roster, candidates=[facts("free-k", "K", "SEA")], roles={}, catalog={}, market={}, rankings=rankings)
+    return decision, push
+
+
 def keys(value):
     if isinstance(value, dict):
         return set(value) | {key for item in value.values() for key in keys(item)}
@@ -113,8 +130,8 @@ def test_the_rollover_week_waits_while_the_playoff_horizon_stays_separate():
         ("BEST SUPPORTED WEEK 11 RB OPTION", "NO RECOMMENDATION"), ("BEST INJURY INSURANCE OPTION", "INFORMATIONAL WATCHLIST"),
         ("BEST PLAYOFF DEPTH OPTION", "NO RECOMMENDATION")]
     assert [(option["option"], option["action"]) for option in df["options"]] == [
-        ("KEEP CIN", "MONITOR"), ("REPLACE CIN FOR WEEK 11", "NO RECOMMENDATION"), ("ADD A PLAYOFF DEFENSE", "PRELIMINARY RECOMMENDATION"),
-        ("HOLD TWO DEFENSES", "NO RECOMMENDATION")]
+        ("KEEP CIN", "MONITOR"), ("REPLACE CIN FOR WEEK 11", "NO RECOMMENDATION"), ("PLAYOFF DEFENSE TO WATCH", "PRELIMINARY RECOMMENDATION"),
+        ("ADD AN EXTRA PLAYOFF DEFENSE", "NO RECOMMENDATION")]
     add_playoff = df["options"][2]
     assert add_playoff["summary"].endswith("Not executable yet: NO SAFE DROP VERIFIED — releasing CIN waits for the Week 11 check, and no bench player is releasable.")
     assert add_playoff["playoff"] == ("PIT: ROS ECR 5.0 (experts 4–6) · playoff weeks W12 vs SEA, W13 vs SEA, W14 vs SEA. "
@@ -162,13 +179,18 @@ def test_a_supported_move_is_restated_from_priority_moves_not_rederived():
     assert (move["decision"], move["add"]["player_id"], move["drop"]["player_id"]) == ("ADD_DROP", "PIT", "CIN")
     assert (df["week"]["state"], df["week"]["player"], df["keep"]["state"]) == ("SUPPORTED", "PIT", "REPLACE")
     assert df["week"]["text"] == "ADD PIT · DROP CIN — Priority Move #1."
-    assert push["now"] == "Priority Move #1: ADD PIT · DROP CIN. Details are in the Waiver Plan below."
+    assert push["now"] == "Priority Move #1: ADD PIT · DROP CIN."
     assert df["current"]["week_ecr"] == 20.0 and (df["board"][0]["player"], df["board"][0]["week_ecr"], df["board"][0]["priority_move"]) == ("PIT", 2.0, 1)
     # Fresh ranks restore the authoritative path: the decision's move is the one RECOMMENDATION and no preliminary claim survives.
     center = push["action_center"]
     assert (center["transition"], center["top"]["action"], center["top"]["text"]) == ("RANKINGS_AVAILABLE", "RECOMMENDATION", push["now"])
+    # The released defense is never shown as KEEP: its card states the release and what keeping it would skip.
     assert [(option["option"], option["action"]) for option in df["options"][:3]] == [
-        ("KEEP CIN", "NO RECOMMENDATION"), ("REPLACE CIN FOR WEEK 11", "RECOMMENDATION"), ("ADD A PLAYOFF DEFENSE", "NO RECOMMENDATION")]
+        ("CIN — RELEASED BY PRIORITY MOVE #1", "NO RECOMMENDATION"), ("REPLACE CIN FOR WEEK 11", "RECOMMENDATION"), ("PLAYOFF DEFENSE TO WATCH", "NO RECOMMENDATION")]
+    released = df["options"][0]
+    assert released["summary"] == "Not kept: Priority Move #1 releases CIN to add PIT. Keeping CIN means skipping that move."
+    assert released["roster_cost"] == "Keeping CIN means skipping Priority Move #1 (ADD PIT)." and "protection rule" not in " ".join(released["evidence"])
+    assert df["keep"]["label"] == "CIN: RELEASED" and not any(option["option"].startswith("KEEP ") for option in df["options"])
     assert df["options"][2]["summary"] == "Covered by Priority Move #1 (the REPLACE option)." and df["options"][1]["safe_drop"] == "Verified by Priority Move #1."
     actions = [option["action"] for option in df["options"]] + [push["running_backs"][key]["action"] for key in ("week", "insurance_call", "rest_of_season")]
     assert "PRELIMINARY RECOMMENDATION" not in actions + [center["top"]["action"]] and actions.count("RECOMMENDATION") == 1
@@ -233,6 +255,87 @@ def test_defense_options_disclose_missing_defense_statistics_instead_of_inventin
     assert options[2]["roster_cost"] == "Needs a roster spot: CIN (protected until the Week 11 check) or a bench player (none releasable)."
 
 
+def test_defense_board_includes_every_verified_available_ranked_candidate():
+    roster = [player("CLE", "DEF", "CLE", index=0)]
+    teams = [team for team in TEAMS if team != "CLE"][:7]
+    candidates = [candidate(f"def-{index}", "DEF", team) for index, team in enumerate(teams)]
+    rest = {"CLE": ros("DEF", 30), **{f"def-{index}": ros("DEF", index + 10) for index in range(len(teams))}}
+    decision = decide(roster, candidates, slots=("DEF",), rest_of_season=rest, capacity=2)
+    push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=SCHEDULE, roster=roster, candidates=[facts(f"def-{index}", "DEF", team) for index, team in enumerate(teams)],
+                              roles={}, catalog={}, market={}, rankings={"horizons": {"this_week": {"state": "UNAVAILABLE", "max_age_seconds": 172800, "ranks": {}}}})
+    board = push["defense"]["board"]
+    assert len(board) == len(teams) == 7
+    assert {item["player_id"] for item in board} == {f"def-{index}" for index in range(len(teams))}
+
+
+def test_kicker_card_keeps_ros_edges_preliminary_and_only_restates_shared_moves():
+    decision, push = kicker_push(current_ros=30, alternative_ros=2)
+    kicker = push["kicker"]
+    assert decision["moves"] == []
+    assert (kicker["action"], kicker["state_label"], kicker["submits_transactions"]) == ("PRELIMINARY RECOMMENDATION", "PRELIMINARY PLAYOFF OPTION", False)
+    assert "not an executable add/drop" in kicker["text"] and "Week 11 kicker consensus ranks are unavailable" in kicker["missing"][0]
+    assert kicker["current"]["player"] == "cam-k" and kicker["current"]["playoff_games"] == [
+        {"week": 12, "text": "vs TEN"}, {"week": 13, "text": "vs TEN"}, {"week": 14, "text": "vs TEN"}]
+    assert kicker["alternatives"][0]["player"] == "free-k" and kicker["alternatives"][0]["playoff_games"][0]["text"] == "vs LAR"
+    assert kicker["drop"] is None and kicker["safe_drop"] != "Verified by Priority Move #1."
+
+    weekly = {"cam-k": rank("K", 30), "free-k": rank("K", 5)}
+    move_decision, moved = kicker_push(current_ros=30, alternative_ros=2, this_week=weekly, capacity=2)
+    kicker = moved["kicker"]
+    assert len(move_decision["moves"]) == 1 and move_decision["moves"][0]["decision"] == "ADD"
+    assert (kicker["action"], kicker["add"]["player"], kicker["drop"], kicker["safe_drop"]) == (
+        "RECOMMENDATION", "free-k", None, "No release needed: the shared move uses an open roster spot.")
+    assert kicker["week"]["text"] == "ADD free-k (open roster spot) — Priority Move #1."
+
+
+def test_skill_position_and_league_scoring_cards_disclose_only_shared_or_configured_evidence():
+    _, waiting = rollover_push()
+    additional = waiting["best_additional_player"]
+    assert (additional["action"], additional["state_label"], additional["player"], additional["drop"]) == (
+        "NO RECOMMENDATION", "NO UPGRADE VERIFIED", None, None)
+    assert additional["safe_drop"] == "No additional add beyond the Priority Moves."
+    assert [item["position"] for item in additional["alternatives"]] == ["RB"]
+    assert "Week 11 consensus ranks are not published" in additional["why"]
+
+    roster = [player("wr-start", "WR", "BUF", index=0)]
+    candidates = [candidate("wr-free", "WR", "SEA")]
+    weekly = {"wr-start": rank("WR", 30), "wr-free": rank("WR", 5)}
+    rest = {"wr-start": ros("WR", 30), "wr-free": ros("WR", 2)}
+    decision = decide(roster, candidates, slots=("WR",), this_week=weekly, rest_of_season=rest, capacity=2)
+    push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=SCHEDULE, roster=roster, candidates=[facts("wr-free", "WR", "SEA")], roles={}, catalog={}, market={},
+                              rankings={"horizons": {"this_week": {"state": "AVAILABLE", "max_age_seconds": 172800, "ranks": weekly}}})
+    move = decision["moves"][0]
+    additional = push["best_additional_player"]
+    assert additional["action"] == "RECOMMENDATION" and additional["player"]["player"] == move["add"]["player"]
+    assert additional["priority"] == move["priority"] and additional["drop"] is None
+    assert additional["safe_drop"] == "No release needed: the shared move uses an open roster spot."
+
+    scoring = {
+        "fgm_0_19": 3, "fgm_20_29": 3, "fgm_30_39": 3, "fgm_40_49": 4, "fgm_50_59": 5, "fgm_60p": 0, "xpm": 1,
+        "pts_allow_0": 10, "pts_allow_1_6": 7, "pts_allow_7_13": 4, "pts_allow_14_20": 1, "pts_allow_21_27": 0,
+        "pts_allow_28_34": -1, "pts_allow_35p": -4, "sack": 1, "int": 2, "fum_rec": 2, "def_td": 6, "safe": 2, "blk_kick": 2,
+    }
+    scoring = {**scoring, "fgm_60p": 0, "fgmiss": -1, "pts_allow": 0, "yds_allow_0_100": 0, "yds_allow_550p": -3, "def_st_td": 6, "def_mystery_rule": 2}
+    _, scored = kicker_push(scoring_settings=scoring)
+    kicker_rows = [(row["label"], row["points"]) for row in scored["kicker"]["scoring"]["rows"]]
+    defense_rows = [(row["label"], row["points"]) for row in scored["defense"]["scoring"]["rows"]]
+    # A key worth zero points changes no score, so it is hidden (and is not reported missing); non-zero keys get readable labels.
+    assert not any(label.startswith("Field goal: 60+") for label, _ in kicker_rows) and ("Missed field goal", -1) in kicker_rows
+    # Raw/unlabelled zero keys (bare pts_allow, yds_allow tiers at 0) are hidden; non-zero yards tiers are labelled; nothing shows a raw key.
+    assert ("Yards allowed: 550+", -3) in defense_rows and ("Special-teams touchdown", 6) in defense_rows
+    assert not any(label.startswith(("Yards allowed: 0-100", "Points allowed (per point)")) for label, _ in defense_rows)
+    assert not any("Sleeper key" in label or "_" in label for label, _ in kicker_rows + defense_rows)
+    assert scored["defense"]["scoring"]["unlabeled_count"] == 1 and scored["kicker"]["scoring"]["unlabeled_count"] == 0
+    # Points-allowed tiers stay even at zero so the D/ST ladder has no gap.
+    assert ("Points allowed: 21-27", 0) in [(row["label"], row["points"]) for row in scored["defense"]["scoring"]["rows"]]
+    assert ("Points allowed: 35+", -4) in [(row["label"], row["points"]) for row in scored["defense"]["scoring"]["rows"]]
+    assert scored["kicker"]["scoring"]["state"] == scored["defense"]["scoring"]["state"] == "AVAILABLE"
+    _, observed = rollover_push(defense_evidence=defense_evidence())
+    assert POINTS_ALLOWED_MISSING in observed["defense"]["matchup"]["limitations"]
+
+
 def test_candidate_facts_use_the_verified_catalog_team_and_sleeper_depth_listing():
     row = push_candidate_facts({"player_id": 7, "player": "Back", "position": "rb", "nfl_team": "JAC", "identity_resolution": {"catalog_team": "NYG"},
                                 "evidence_context": {"health_state": "HEALTHY"}, "sleeper_depth_chart_position": "RB", "sleeper_depth_chart_order": 2})
@@ -240,12 +343,20 @@ def test_candidate_facts_use_the_verified_catalog_team_and_sleeper_depth_listing
 
 
 def test_the_pre_waiver_action_center_renders_every_section_and_state_without_a_bid():
-    _, push = rollover_push()
+    scoring = {
+        "fgm_0_19": 3, "fgm_20_29": 3, "fgm_30_39": 3, "fgm_40_49": 4, "fgm_50_59": 5, "fgm_60p": 0, "xpm": 1,
+        "pts_allow_0": 10, "pts_allow_1_6": 7, "pts_allow_7_13": 4, "pts_allow_14_20": 1, "pts_allow_21_27": 0,
+        "pts_allow_28_34": -1, "pts_allow_35p": -4, "sack": 1, "int": 2, "fum_rec": 2, "def_td": 6, "safe": 2, "blk_kick": 2,
+    }
+    _, push = rollover_push(league={**LEAGUE, "scoring_settings": scoring})
     template = Environment(loader=FileSystemLoader(Path(__file__).resolve().parents[1] / "templates")).get_template("_waiver_playoff_push.html")
     html = template.render(waiver_playoff_push=push)
     for text in ("PRE-WAIVER ACTION CENTER", "PLAYOFF PUSH: WEEK 11", "Final regular-season week", "1</span>CURRENT OBJECTIVE", "2</span>WAIVER DEADLINE",
                  "DEADLINE NOT VERIFIED — CHECK SLEEPER", "3</span>TOP PRIORITY", "4</span>RUNNING BACK OPTIONS", "5</span>DEFENSE OPTIONS",
                  "6</span>SAFE DROP STATUS", "7</span>FAAB CONTEXT", "8</span>WHAT CHANGES WHEN RANKINGS ARRIVE?", "9</span>DATA LIMITATIONS",
+                 "BEST ADDITIONAL PLAYER — QB / RB / WR / TE", "KICKER OPTIONS", "Sleeper league kicker scoring", "Sleeper league D/ST scoring",
+                 "Field goal: 0-19 yards: 3 point(s)", "Points allowed: 35+: -4 point(s)", "not a kicker-points projection",
+                 "omitted keys are not inferred as zero",
                  'data-action="PRELIMINARY RECOMMENDATION"', 'data-action="INFORMATIONAL WATCHLIST"', 'data-action="MONITOR"', 'data-action="NO RECOMMENDATION"',
                  "NO RB ADD NECESSARY", "NO SAFE DROP VERIFIED", "Value-based bid unavailable", 'id="playoff-push-rb-openings"', "Giants Starter is Out (Calf)",
                  "@media(max-width:700px)"):
@@ -315,8 +426,8 @@ def test_defense_options_restate_a_defense_move_that_keeps_the_starting_defense(
     week = {"CIN": rank("DEF", 20), "DAL": rank("DEF", 25), "PIT": rank("DEF", 2)}
     rest = {"CIN": ros("DEF", 12), "DAL": ros("DEF", 30), "PIT": ros("DEF", 5)}
 
-    def defense(roster, this_week=week, **kwargs):
-        decision = decide(roster, [candidate("PIT", "DEF", "PIT")], slots=("DEF",), this_week=this_week, rest_of_season=rest, **kwargs)
+    def defense(roster, this_week=week, rest_of_season=rest, **kwargs):
+        decision = decide(roster, [candidate("PIT", "DEF", "PIT")], slots=("DEF",), this_week=this_week, rest_of_season=rest_of_season, **kwargs)
         push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
                                   schedule_rows=SCHEDULE, roster=roster, candidates=[facts("PIT", "DEF", "PIT")], roles={}, catalog={}, market={}, rankings={})
         return decision, push["defense"]
@@ -328,8 +439,8 @@ def test_defense_options_restate_a_defense_move_that_keeps_the_starting_defense(
     assert [(move["kind"], move["decision"], move["add"]["player"], move["drop"]["player"]) for move in swap["moves"]] == [
         ("CURRENT_WEEK_UPGRADE", "ADD_DROP", "PIT", "DAL")]
     assert [(option["option"], option["action"]) for option in df["options"]] == [
-        ("KEEP CIN", "NO RECOMMENDATION"), ("REPLACE CIN FOR WEEK 11", "RECOMMENDATION"), ("ADD A PLAYOFF DEFENSE", "NO RECOMMENDATION"),
-        ("HOLD TWO DEFENSES", "NO RECOMMENDATION")]
+        ("KEEP CIN", "NO RECOMMENDATION"), ("REPLACE CIN FOR WEEK 11", "RECOMMENDATION"), ("PLAYOFF DEFENSE TO WATCH", "NO RECOMMENDATION"),
+        ("ADD AN EXTRA PLAYOFF DEFENSE", "NO RECOMMENDATION")]
     keep, replace, hold = df["options"][0], df["options"][1], df["options"][3]
     assert keep["summary"] == "CIN stays on your roster: Priority Move #1 adds PIT by releasing DAL to take your DEF slot in Week 11."
     assert (replace["summary"], replace["roster_cost"], replace["safe_drop"]) == (
@@ -337,7 +448,15 @@ def test_defense_options_restate_a_defense_move_that_keeps_the_starting_defense(
         "20.0 (lower is better).", "Releases DAL.", "Verified by Priority Move #1.")
     assert (hold["roster_cost"], hold["safe_drop"], df["safe_drop"]) == ("Releases DAL.", "Verified by Priority Move #1.", "Verified by Priority Move #1, which releases DAL.")
     assert "Releases CIN" not in json.dumps(df["options"]) and df["next_action"] == {
-        "action": "RECOMMENDATION", "text": "Priority Move #1: ADD PIT · DROP DAL. Its details are in the Waiver Plan below."}
+        "action": "RECOMMENDATION", "text": "Priority Move #1: ADD PIT · DROP DAL."}
+    assert hold["summary"].endswith("You would hold PIT and CIN.")
+    # A third rostered defense that the move keeps is listed among the held defenses (never hidden); the released one never is.
+    three, df = defense([*both, player("NE", "DEF", "NE", starter=False)], this_week={**week, "NE": rank("DEF", 21)},
+                        rest_of_season={**rest, "NE": ros("DEF", 8)})
+    assert [(move["add"]["player"], move["drop"]["player"]) for move in three["moves"]] == [("PIT", "DAL")]
+    assert df["options"][3]["summary"].endswith("You would hold PIT, CIN and NE.") and df["options"][3]["playoff"] == "Holds PIT, CIN and NE."
+    # The title is neutral (no count that depends on a release); the held defenses are stated in the summary.
+    assert df["options"][3]["option"] == "ADD AN EXTRA PLAYOFF DEFENSE"
     # With an open roster spot the same this-week add releases nobody.
     open_spot, df = defense([player("CIN", "DEF", "CIN", index=0)], capacity=2)
     assert [(move["kind"], move["decision"], move.get("drop")) for move in open_spot["moves"]] == [("CURRENT_WEEK_UPGRADE", "ADD", None)]
@@ -350,3 +469,218 @@ def test_defense_options_restate_a_defense_move_that_keeps_the_starting_defense(
     assert (df["options"][1]["action"], df["options"][1]["summary"], df["options"][1]["roster_cost"]) == (
         "NO RECOMMENDATION", "Not needed: Priority Move #1 adds PIT by releasing DAL and keeps CIN.", "None: CIN is not released.")
     assert "Releases CIN" not in json.dumps(df["options"])
+
+
+def test_alternative_defense_card_never_claims_protection_or_another_moves_verification():
+    # The engine replaces CIN with PIT this week; NO is the defense clearly ahead for the rest of the season but is not the move's add.
+    roster = [player("CIN", "DEF", "CIN", index=0)]
+    ranks = {"CIN": rank("DEF", 20), "PIT": rank("DEF", 2), "NO": rank("DEF", 30)}
+    rest = {"CIN": ros("DEF", 12), "PIT": ros("DEF", 6), "NO": ros("DEF", 3)}
+    decision = decide(roster, [candidate("PIT", "DEF", "PIT"), candidate("NO", "DEF", "NO")], slots=("DEF",), this_week=ranks, rest_of_season=rest)
+    (move,) = decision["moves"]
+    assert (move["add"]["player_id"], move["drop"]["player_id"]) == ("PIT", "CIN")
+    push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=SCHEDULE, roster=roster, candidates=[facts("PIT", "DEF", "PIT"), facts("NO", "DEF", "NO")], roles={}, catalog={},
+                              market={}, rankings={"horizons": {"this_week": {"state": "AVAILABLE", "max_age_seconds": 172800, "ranks": ranks}}})
+    options = {option["option"]: option for option in push["defense"]["options"]}
+    alternative = options["PLAYOFF DEFENSE TO WATCH"]
+    assert alternative["player"] == "NO"
+    assert "protected" not in alternative["roster_cost"] and "Verified by Priority Move" not in alternative["safe_drop"]
+    assert alternative["roster_cost"].startswith("Needs a roster spot: Priority Move #1 already releases CIN for PIT")
+    assert "CIN — RELEASED BY PRIORITY MOVE #1" in options and not any(name.startswith("KEEP ") for name in options)
+    assert all("protected" not in item["reason"] or item["player"] != "CIN" for item in push["plan"]["protect"])
+    # The extra-defense card pairs the alternative with the added defense, never the released one.
+    hold = push["defense"]["options"][3]
+    assert hold["option"].startswith("ADD AN EXTRA PLAYOFF DEFENSE") and hold["playoff"] == "Adds NO beside PIT." and "beside CIN" not in json.dumps(hold)
+
+
+def test_extra_defense_watchlist_states_each_bench_release_outcome_on_the_post_move_roster():
+    # Live shape: the move adds PIT and releases the starting CIN; the bench holds DAL (DEF) and an Out WR. NO is clearly ahead for the playoffs.
+    roster = [player("CIN", "DEF", "CIN", index=0), player("DAL", "DEF", "DAL", starter=False)]
+    ranks = {"CIN": rank("DEF", 20), "PIT": rank("DEF", 2), "NO": rank("DEF", 30), "DAL": rank("DEF", 25)}
+    rest = {"CIN": ros("DEF", 12), "PIT": ros("DEF", 6), "NO": ros("DEF", 3), "DAL": ros("DEF", 5)}
+    decision = decide(roster, [candidate("PIT", "DEF", "PIT"), candidate("NO", "DEF", "NO")], slots=("DEF",), this_week=ranks, rest_of_season=rest)
+    move = decision["moves"][0]
+    assert (move["add"]["player"], move["drop"]["player"]) == ("PIT", "CIN")
+    decision["drop_candidates"] = {"players": [
+        {"player_id": "CIN", "player": "CIN", "position": "DEF", "state": "VERIFIED_DROP"},
+        {"player_id": "wr-out", "player": "Out WR", "position": "WR", "state": "RELEASABLE"},
+        {"player_id": "DAL", "player": "DAL", "position": "DEF", "state": "RELEASABLE"}]}
+    push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=SCHEDULE, roster=roster, candidates=[facts("PIT", "DEF", "PIT"), facts("NO", "DEF", "NO")], roles={}, catalog={},
+                              market={}, rankings={"horizons": {"this_week": {"state": "AVAILABLE", "max_age_seconds": 172800, "ranks": ranks}}})
+    hold = push["defense"]["options"][3]
+    assert (hold["option"], hold["action"]) == ("ADD AN EXTRA PLAYOFF DEFENSE — WATCHLIST", "INFORMATIONAL WATCHLIST")
+    assert hold["summary"].startswith("Release Out WR (WR) → you hold PIT, DAL and NO (3 defenses); "
+                                      "release DAL (DEF) → you hold PIT and NO (2 defenses). ")
+    assert hold["summary"].endswith("Not checked by the waiver engine — not a recommendation.")
+    # The move's own release (CIN) is never offered again, and no count appears in the title.
+    assert "release CIN" not in hold["summary"].lower() and not any(word in hold["option"] for word in ("TWO", "THREE"))
+
+
+def test_playoff_weeks_exclude_past_rounds_and_weeks_after_the_final():
+    _, current = rollover_push()
+    assert current["playoff_weeks"] == [WEEK + 1, WEEK + 2, WEEK + 3]
+    _, later = rollover_push(week=WEEK + 2)
+    assert later["playoff_weeks"] == [WEEK + 2, WEEK + 3]
+    _, after = rollover_push(week=WEEK + 4)
+    assert after["playoff_weeks"] == []
+
+
+def test_final_fantasy_week_from_the_bracket_or_team_count_and_never_guessed():
+    from services.waiver_playoff_push import final_fantasy_week
+    settings = LEAGUE["settings"]
+    assert final_fantasy_week(settings, BRACKET) == WEEK + 3
+    assert final_fantasy_week(settings) == WEEK + 3  # six teams: three one-week rounds
+    assert final_fantasy_week({**settings, "playoff_teams": 4}) == WEEK + 2
+    assert final_fantasy_week({**settings, "playoff_round_type": 2}, BRACKET) is None
+    assert final_fantasy_week({}) is None and final_fantasy_week(None) is None
+
+
+def test_players_to_protect_never_include_a_releasable_or_released_player():
+    from services.waiver_playoff_push import _roster_plan
+    decision = {"ros_value": {"drop_status": {"a": {"state": "PROTECTED", "reason": "value"}, "b": {"state": "PROTECTED", "reason": "rule"},
+                                              "c": {"state": "PROTECTED", "reason": "value"}}},
+                "drop_candidates": {"players": [{"player_id": "a", "player": "A", "position": "WR", "state": "RELEASABLE"}]},
+                "moves": [{"decision": "ADD_DROP", "drop": {"player_id": "c", "player": "C"}}]}
+    roster = [{"player_id": pid, "player": pid.upper(), "position": "WR", "is_starter": False} for pid in ("a", "b", "c")]
+    plan = _roster_plan(decision, roster, {"weeks": set(), "teams": set(), "games": set()}, [])
+    assert [item["player"] for item in plan["protect"]] == ["B"]
+
+
+def test_consensus_rank_formatting_tolerates_non_float_values():
+    from services.waiver_playoff_push import _ecr
+    assert (_ecr(12), _ecr(12.34), _ecr("7.25"), _ecr(None), _ecr(True), _ecr("n/a"), _ecr({})) == ("12.0", "12.3", "7.2", None, None, None, None)
+
+
+@pytest.mark.parametrize("bench_releases", [True, False])
+def test_extra_defense_card_never_pairs_the_moves_own_add_with_itself(bench_releases):
+    # The move releases the starting CIN and adds PIT, the only defense clearly ahead (covers_best): the card is covered by the move.
+    roster = [player("CIN", "DEF", "CIN", index=0), player("DAL", "DEF", "DAL", starter=False)]
+    ranks = {"CIN": rank("DEF", 20), "PIT": rank("DEF", 2), "DAL": rank("DEF", 25)}
+    rest = {"CIN": ros("DEF", 12), "PIT": ros("DEF", 3), "DAL": ros("DEF", 5)}
+    decision = decide(roster, [candidate("PIT", "DEF", "PIT")], slots=("DEF",), this_week=ranks, rest_of_season=rest)
+    move = decision["moves"][0]
+    assert (move["add"]["player"], move["drop"]["player"]) == ("PIT", "CIN")
+    decision["drop_candidates"] = {"players": [{"player_id": "DAL", "player": "DAL", "position": "DEF", "state": "RELEASABLE"}] if bench_releases else []}
+    push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=SCHEDULE, roster=roster, candidates=[facts("PIT", "DEF", "PIT")], roles={}, catalog={}, market={},
+                              rankings={"horizons": {"this_week": {"state": "AVAILABLE", "max_age_seconds": 172800, "ranks": ranks}}})
+    hold = push["defense"]["options"][3]
+    text = json.dumps(hold)
+    assert hold["action"] == "NO RECOMMENDATION" and hold["option"] == "ADD AN EXTRA PLAYOFF DEFENSE"
+    assert hold["summary"].startswith("Covered by Priority Move #1, which adds PIT")
+    assert "PIT and PIT" not in text and "beside PIT" not in text and "beside CIN" not in text
+
+
+def _render_push(push):
+    template = Environment(loader=FileSystemLoader(Path(__file__).resolve().parents[1] / "templates")).get_template("_waiver_playoff_push.html")
+    return template.render(waiver_playoff_push=push)
+
+
+def test_defense_card_names_the_priority_move_add_and_labels_other_defenses_as_watch_only():
+    # Close call this week (overlapping ranges) with a clear ROS edge: an OPTIONAL move adding PIT; NO is the top ROS alternative but not the add.
+    roster = [player("CIN", "DEF", "CIN", index=0)]
+    ranks = {"CIN": rank("DEF", 6), "PIT": rank("DEF", 5), "NO": rank("DEF", 30)}
+    rest = {"CIN": ros("DEF", 12), "PIT": ros("DEF", 6), "NO": ros("DEF", 3)}
+    decision = decide(roster, [candidate("PIT", "DEF", "PIT"), candidate("NO", "DEF", "NO")], slots=("DEF",), this_week=ranks, rest_of_season=rest)
+    (move,) = decision["moves"]
+    assert (move["add"]["player_id"], move["drop"]["player_id"], move["urgency"]) == ("PIT", "CIN", "OPTIONAL")
+    push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=SCHEDULE, roster=roster, candidates=[facts("PIT", "DEF", "PIT"), facts("NO", "DEF", "NO")], roles={}, catalog={},
+                              market={}, rankings={"horizons": {"this_week": {"state": "AVAILABLE", "max_age_seconds": 172800, "ranks": ranks}}})
+    # The Top Priority tag follows the move's urgency: a close call is OPTIONAL, not RECOMMENDATION.
+    assert push["action_center"]["top"]["action"] == "OPTIONAL" and "OPTIONAL" in ACTION_STATES
+    assert push["defense"]["move_add"] == {"priority": 1, "player": "PIT", "player_id": "PIT"}
+    html = _render_push(push)
+    assert 'PRIORITY MOVE #1:</span> ADD PIT' in html and "ALSO WATCH (INFORMATIONAL):</span>" in html
+    assert "TOP AVAILABLE ALTERNATIVE" not in html and 'data-action="OPTIONAL"' in html
+    assert "PLAYOFF DEFENSE TO WATCH" in html and "ADD A PLAYOFF DEFENSE" not in html
+    # Without a defense move the plain alternative label stays.
+    _, plain = rollover_push()
+    assert plain["defense"]["move_add"] is None and "TOP AVAILABLE ALTERNATIVE" in _render_push(plain)
+
+
+def test_faab_card_never_prints_none_dollars_and_bracket_is_not_provisional_once_playoffs_start():
+    _, push = rollover_push()
+    push["action_center"]["faab"] = {**push["action_center"]["faab"], "state": "AVAILABLE", "remaining": None, "budget": None}
+    html = _render_push(push)
+    assert "$None" not in html and "Budget unavailable" in html
+    push["action_center"]["faab"] = {**push["action_center"]["faab"], "remaining": 39, "budget": None}
+    html = _render_push(push)
+    assert "$39 remaining" in html and "$None" not in html
+    _, playoffs = rollover_push(week=WEEK + 2)
+    text = playoffs["playoffs"]["text"]
+    assert playoffs["phase"] == "PLAYOFFS" and "provisional" not in text and text.startswith("Sleeper's playoff bracket gave you a first-round bye")
+
+
+def test_extra_defense_card_pairs_the_next_clear_defense_when_the_move_adds_the_best_one():
+    # The move releases CIN for PIT (the best clear-edge defense); NO is also clearly ahead of CIN, so the card pairs NO with PIT.
+    roster = [player("CIN", "DEF", "CIN", index=0), player("DAL", "DEF", "DAL", starter=False)]
+    ranks = {"CIN": rank("DEF", 20), "PIT": rank("DEF", 2), "NO": rank("DEF", 30), "DAL": rank("DEF", 25)}
+    rest = {"CIN": ros("DEF", 12), "PIT": ros("DEF", 3), "NO": ros("DEF", 6), "DAL": ros("DEF", 5)}
+    decision = decide(roster, [candidate("PIT", "DEF", "PIT"), candidate("NO", "DEF", "NO")], slots=("DEF",), this_week=ranks, rest_of_season=rest)
+    move = decision["moves"][0]
+    assert (move["add"]["player"], move["drop"]["player"]) == ("PIT", "CIN")
+    decision["drop_candidates"] = {"players": []}
+    push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=SCHEDULE, roster=roster, candidates=[facts("PIT", "DEF", "PIT"), facts("NO", "DEF", "NO")], roles={}, catalog={},
+                              market={}, rankings={"horizons": {"this_week": {"state": "AVAILABLE", "max_age_seconds": 172800, "ranks": ranks}}})
+    hold = push["defense"]["options"][3]
+    text = json.dumps(hold)
+    # DAL stays rostered (no bench release here), so the post-move holding is PIT and DAL.
+    assert hold["playoff"] == "Adds NO beside PIT and DAL."
+    assert "PIT and PIT" not in text and "beside CIN" not in text and "Covered by Priority Move" not in hold["summary"]
+
+
+def _def_push(roster, cands, week, rest, slots=("DEF",), capacity=None):
+    kwargs = {"capacity": capacity} if capacity else {}
+    decision = decide(roster, [candidate(pid, pos, team) for pid, pos, team in cands], slots=slots, this_week=week, rest_of_season=rest, **kwargs)
+    push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=SCHEDULE, roster=roster, candidates=[facts(pid, pos, team) for pid, pos, team in cands], roles={}, catalog={},
+                              market={}, rankings={"horizons": {"this_week": {"state": "AVAILABLE", "max_age_seconds": 172800, "ranks": week}}})
+    return decision, push
+
+
+def test_defense_cards_never_offer_a_release_a_priority_move_already_takes():
+    # Bench swap: Priority Move #1 adds PIT by releasing the bench DAL and keeps CIN; NO is clearly ahead for the rest of the season.
+    roster = [player("CIN", "DEF", "CIN", index=0), player("DAL", "DEF", "DAL", starter=False)]
+    decision, push = _def_push(roster, [("PIT", "DEF", "PIT"), ("NO", "DEF", "NO")],
+                               {"CIN": rank("DEF", 20), "DAL": rank("DEF", 25), "PIT": rank("DEF", 2), "NO": rank("DEF", 30)},
+                               {"CIN": ros("DEF", 12), "DAL": ros("DEF", 30), "PIT": ros("DEF", 5), "NO": ros("DEF", 3)})
+    assert [(m["add"]["player"], m["drop"]["player"]) for m in decision["moves"] if m["decision"] == "ADD_DROP"] == [("PIT", "DAL")]
+    watch = push["defense"]["options"][2]
+    assert watch["player"] == "NO" and "DAL" not in watch["roster_cost"] and "DAL" not in watch["safe_drop"]
+    assert "DAL" not in push["defense"]["options"][3]["safe_drop"]
+    # The action center lists DAL as Move #1's release, not as a spare one.
+    assert [(p["player"], p["label"]) for p in push["action_center"]["safe_drop"]["players"]] == [("DAL", "Released by Priority Move #1")]
+    # A WR move that takes the only releasable bench player leaves no release for any defense card.
+    roster = [player("CIN", "DEF", "CIN", index=0), player("wr-start", "WR", "KC", index=1), player("wr-bench", "WR", "BUF", starter=False)]
+    decision, push = _def_push(roster, [("wr-free", "WR", "DEN"), ("NO", "DEF", "NO")],
+                               {"CIN": rank("DEF", 5), "NO": rank("DEF", 30), "wr-start": rank("WR", 60), "wr-free": rank("WR", 10), "wr-bench": rank("WR", 80)},
+                               {"CIN": ros("DEF", 12), "NO": ros("DEF", 3), "wr-start": ros("WR", 50), "wr-free": ros("WR", 20), "wr-bench": ros("WR", 90)},
+                               slots=("DEF", "WR"), capacity=3)
+    assert [(m["add"]["player_id"], m["drop"]["player_id"]) for m in decision["moves"]] == [("wr-free", "wr-bench")]
+    assert not [o["option"] for o in push["defense"]["options"] if any("wr-bench" in (o.get(f) or "") for f in ("summary", "roster_cost", "safe_drop"))]
+    assert "wr-bench" not in push["defense"]["safe_drop"] and push["plan"]["flexibility"] == "No bench release left after the Priority Moves."
+
+
+def test_hold_outcomes_never_dangles_when_only_the_moves_own_release_is_listed():
+    text = _hold_outcomes({"player": "NO", "player_id": "NO"}, [{"player_id": "CIN", "player": "CIN", "position": "DEF"}], ["PIT"], {"player_id": "CIN"})
+    assert text.startswith("No bench release left after the Priority Moves") and "Release" not in text and "one of these bench releases" not in text
+
+
+def test_an_optional_move_carries_the_same_tag_wherever_the_defense_section_restates_it():
+    roster = [player("CIN", "DEF", "CIN", index=0), player("DAL", "DEF", "DAL", starter=False)]
+    ranks = {"CIN": rank("DEF", 20), "PIT": rank("DEF", 2), "NO": rank("DEF", 30), "DAL": rank("DEF", 25)}
+    rest = {"CIN": ros("DEF", 12), "PIT": ros("DEF", 6), "NO": ros("DEF", 3), "DAL": ros("DEF", 5)}
+    for urgency, tag in (("OPTIONAL", "OPTIONAL"), ("MATERIAL", "RECOMMENDATION")):
+        decision = decide(roster, [candidate("PIT", "DEF", "PIT"), candidate("NO", "DEF", "NO")], slots=("DEF",), this_week=ranks, rest_of_season=rest)
+        decision["moves"][0]["urgency"] = urgency
+        push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026,
+                                  week=WEEK, schedule_rows=SCHEDULE, roster=roster, candidates=[facts("PIT", "DEF", "PIT"), facts("NO", "DEF", "NO")],
+                                  roles={}, catalog={}, market={},
+                                  rankings={"horizons": {"this_week": {"state": "AVAILABLE", "max_age_seconds": 172800, "ranks": ranks}}})
+        replace = next(o for o in push["defense"]["options"] if o["option"].startswith("REPLACE "))
+        tags = {push["action_center"]["top"]["action"], push["defense"]["next_action"]["action"], replace["action"], push["defense"]["week"]["action"]}
+        assert tags == {tag}, (urgency, tags)

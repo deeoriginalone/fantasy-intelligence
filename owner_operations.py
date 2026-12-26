@@ -45,7 +45,7 @@ from services.waiver_roster_decision import (FAAB_DISCLOSURE, build_manager_plan
 from services.waiver_candidate_universe import build_waiver_candidate_universe, candidate_health_group, candidate_universe_funnel, explain_catalog_player, find_catalog_players
 from services.sleeper_snapshots import read_transaction_history
 from services.waiver_market_evidence import build_faab_market_evidence, market_context
-from services.waiver_playoff_push import build_playoff_push, push_candidate_facts
+from services.waiver_playoff_push import build_playoff_push, final_fantasy_week, push_candidate_facts
 from services.team_defense_evidence import EVIDENCE_FILE as TEAM_DEFENSE_EVIDENCE_FILE, read_team_defense
 from services.position_decision_comparison import POSITIONS as POSITION_RULE_POSITIONS, read_position_evidence
 from services.waiver_role_evidence import build_role_index, role_coverage_summary, role_evidence
@@ -3342,6 +3342,49 @@ def create_owner_operations_blueprint(
         ))
         faab_inputs = {**(meta.get("faab_balance") or {}), "min_bid": ((league_payload or {}).get("settings") or {}).get("waiver_bid_min")}
         roster_capacity = len((league_payload or {}).get("roster_positions") or []) or None
+        # Sleeper's winners bracket is read once (LIVE only) so the waiver decision and the playoff push use the same final fantasy week.
+        waiver_bracket = None
+        if context.get("mode") == "LIVE" and not current_app.testing:
+            try:
+                waiver_bracket = get_winners_bracket(current_app.config.get("SLEEPER_LEAGUE_ID", ""))
+            except Exception:
+                waiver_bracket = None
+        waiver_final_week = final_fantasy_week((league_payload or {}).get("settings"), waiver_bracket)
+        waiver_evidence_pool = {str(candidate.get("player_id") or ""): candidate for candidate in [*preliminary_suggestions, *questionable_candidates]}
+
+        def waiver_candidate_evidence(player_ids):
+            """Stored usage and points-allowed rows for the PRELIMINARY near-tie lean (waiver.candidate_comparison.provisional.v1). SELECT only;
+            None outside LIVE mode and in tests unless injected. Identity is the resolved GSIS ID only; a failed read sits the families out."""
+            subjects = {}
+            for player_id in player_ids:
+                item = waiver_evidence_pool.get(str(player_id)) or {}
+                if item.get("opportunity_identity_state") == "RESOLVED" and item.get("opportunity_player_id"):
+                    subjects[str(player_id)] = {"gsis_id": item["opportunity_player_id"], "identity_state": "RESOLVED",
+                                                "method": item.get("opportunity_identity_method") or "crosswalk", "blockers": []}
+                else:
+                    subjects[str(player_id)] = {"gsis_id": None, "identity_state": item.get("opportunity_identity_state") or "UNRESOLVED", "method": None,
+                                                "blockers": ["GSIS_IDENTITY_MISSING"]}
+            injected = current_app.config.get("WAIVER_CANDIDATE_EVIDENCE")
+            if injected is not None:
+                # Test/QA injection: receives the same identity subjects the live read would use (unresolved players carry no GSIS ID).
+                return injected(player_ids, subjects) if callable(injected) else injected
+            if (context.get("mode") or "LIVE") != "LIVE" or current_app.testing:
+                return None
+            evidence_conn = None
+            try:
+                evidence_conn = get_db_connection()
+                return read_position_evidence(evidence_conn, season=meta.get("season"), week=meta.get("week"), subjects=subjects,
+                                              now=datetime.now(timezone.utc))
+            except Exception:
+                current_app.logger.exception("Stored player usage could not be read for the waiver candidate comparison")
+                return {"state": "UNAVAILABLE", "reason": "Stored player usage could not be read.", "players": {}, "allowed": {"state": "UNAVAILABLE"}}
+            finally:
+                if evidence_conn is not None:
+                    try:
+                        evidence_conn.close()
+                    except Exception:
+                        pass
+
         waiver_decision = build_waiver_roster_decision(
             roster=[waiver_decision_roster_player(player) for player in wda_roster],
             candidates=[waiver_decision_candidate(candidate) for candidate in [*preliminary_suggestions, *questionable_candidates]],
@@ -3350,7 +3393,7 @@ def create_owner_operations_blueprint(
             pool_allowed=pool_evidence.get("allowed") is True, pool_blockers=pool_evidence.get("blockers") or [],
             owned_player_ids=(pool_evidence.get("ownership") or {}).get("owned_player_ids") or [], roster_capacity=roster_capacity,
             empty_required_slots=next((player.get("sleeper_empty_required_slots") for player in roster), None), faab_balance=meta.get("faab_balance") or {},
-            team_needs=team_needs,
+            team_needs=team_needs, final_week=waiver_final_week, candidate_evidence_reader=waiver_candidate_evidence,
         )
         attach_waiver_decision_faab(waiver_decision, faab_inputs)
         # League FAAB history is attached after every decision is final: it is descriptive context and never changes a move or its order.
@@ -3388,10 +3431,7 @@ def create_owner_operations_blueprint(
                     push_league["matchups"] = get_matchups(league_id, meta.get("week")) if isinstance(meta.get("week"), int) else None
                 except Exception:
                     push_league["matchups"] = None
-                try:
-                    push_league["bracket"] = get_winners_bracket(league_id)
-                except Exception:
-                    push_league["bracket"] = None
+                push_league["bracket"] = waiver_bracket
             push_schedule = waiver_role_reads.get("schedule") if isinstance(waiver_role_reads, dict) and isinstance(waiver_role_reads.get("schedule"), list) else None
             # Observed team statistics: a read of the file the scheduled nflverse refresh publishes; this page never fetches or writes it.
             defense_path = current_app.config.get("TEAM_DEFENSE_EVIDENCE_PATH") or (None if current_app.testing else f"{current_app.instance_path}/{TEAM_DEFENSE_EVIDENCE_FILE}")

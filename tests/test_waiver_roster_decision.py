@@ -548,6 +548,26 @@ def test_fresh_ros_never_turns_missing_current_week_evidence_into_a_pass():
     assert result["rest_of_season"]["state"] == "AVAILABLE"
 
 
+def test_fresh_ros_breaks_a_slot_fill_tie_as_preliminary_while_current_week_ranks_are_unavailable():
+    # Stale current-week consensus beside fresh rest-of-season ranks: with no current-week rank at all, an empty required slot is ordered by
+    # fresh ROS consensus (labelled PRELIMINARY), not by name.
+    result = decide([player("wr-start", "WR", "KC", index=0)], [candidate("wr-zed", "WR", "DEN"), candidate("wr-abe", "WR", "LV")],
+                    slots=("WR", "WR"), capacity=3, empty_slots=("WR",),
+                    rest_of_season={"wr-start": ros("WR", 30), "wr-zed": ros("WR", 5), "wr-abe": ros("WR", 60)})
+    (move,) = result["moves"]
+    assert (move["add"]["player_id"], [fallback["player_id"] for fallback in move["fallbacks"]]) == ("wr-zed", ["wr-abe"])
+    assert {view["rank"]["state"] for view in (move["add"], *move["fallbacks"])} == {"UNRANKED"}
+    assert move["ordering"] == "ROS_TIEBREAK_PRELIMINARY"
+    assert any(text.startswith("PRELIMINARY: no option has a current-week rank") for text in move["disclosures"])
+
+
+def test_slot_fill_without_any_rank_keeps_stable_name_order():
+    result = decide([player("wr-start", "WR", "KC", index=0)], [candidate("wr-zed", "WR", "DEN"), candidate("wr-abe", "WR", "LV")],
+                    slots=("WR", "WR"), capacity=3, empty_slots=("WR",), rest_of_season={"wr-start": ros("WR", 30)})
+    (move,) = result["moves"]
+    assert move["add"]["player_id"] == "wr-abe" and move["ordering"] == "VERIFIED_EQUIVALENT_OPTIONS"
+
+
 def test_blocked_ownership_withholds_every_move_even_with_fresh_ros():
     result = one_wr_starter(this_week=WR_UPGRADE, rest_of_season={"wr-start": ros("WR", 40), "wr-free": ros("WR", 5)},
                             pool_allowed=False, pool_blockers=["WAIVER_OWNERSHIP_RETRIEVAL_FAILED"])
@@ -1122,3 +1142,340 @@ def test_priority_drop_lines_state_what_each_claim_does_with_the_roster():
                           this_week={"wr-start": rank("WR", 30), "wr-q": rank("WR", 10)}, capacity=2)
     assert lines(questionable) == {"wr-q": "Not evaluated — no supported ADD exists yet (Priority Move #1)"}
     assert lines(surplus_league(pool_allowed=False, pool_blockers=["WAIVER_OWNERSHIP_RETRIEVAL_FAILED"])) == {}
+
+
+# --- waiver.low_cost_drop.v1 ------------------------------------------------------------------------------------------------------------
+
+def bench_with(player_id, **changes):
+    return [({**item, **changes} if item["player_id"] == player_id else item) for item in surplus_bench()]
+
+
+DEF_UPGRADE_WEEK = {"def": rank("DEF", 14, expert_best_rank=8, expert_worst_rank=20), "def-free": rank("DEF", 8, expert_best_rank=4, expert_worst_rank=15)}
+DEF_UPGRADE_ROS = {"def-free": ros_range("DEF", 10, 6, 15), "def": ros_range("DEF", 12, 8, 16)}
+
+
+DEF_MATERIAL_WEEK = {"def": rank("DEF", 14, expert_best_rank=8, expert_worst_rank=20), "def-free": rank("DEF", 3, expert_best_rank=2, expert_worst_rank=4)}
+WR_POOL = [candidate("wr-fa-1", "WR", "NO"), candidate("wr-fa-2", "WR", "CLE")]
+
+
+def def_upgrade(bench=None, *, week=DEF_UPGRADE_WEEK, rest=None, candidates=None, **overrides):
+    return surplus_league(starters_core() + (bench if bench is not None else bench_with("wr-5", health_state="OUT")),
+                          candidates=[candidate("def-free", "DEF", "NO")] + list(candidates or []), week=week, rest={**DEF_UPGRADE_ROS, **(rest or {})}, **overrides)
+
+
+SAME_WEEK = {"wr-hot": rank("WR", 9, expert_best_rank=5, expert_worst_rank=14)}
+SAME_ROS = {"wr-hot": ros_range("WR", 22, 18, 26)}
+
+
+def wr_upgrade(bench=None, *, candidates=None, **overrides):
+    """OPTIONAL same-position upgrade: wr-hot over the FLEX wr-3 (overlapping week ranges). No bench WR is clearly beaten for the rest of the
+    season, the replaced starter is stronger, and no cross-position basis exists, so only the low-cost fallback can release anyone."""
+    return surplus_league(starters_core() + (bench if bench is not None else bench_with("wr-5", health_state="OUT")),
+                          candidates=[candidate("wr-hot", "WR", "NO")] + (WR_POOL if candidates is None else list(candidates)),
+                          week=SAME_WEEK, rest=SAME_ROS, **overrides)
+
+
+def released(result, player_id="wr-5"):
+    return any((move.get("drop") or {}).get("player_id") == player_id for move in result["moves"])
+
+
+def test_clearly_beaten_replaced_defense_is_released_before_any_low_cost_release():
+    # QA P1: an existing verified release (the replaced starter is clearly behind for the rest of the season) wins over the Out bench WR.
+    result = def_upgrade(rest={"def-free": ros_range("DEF", 10, 6, 13), "def": ros_range("DEF", 25, 22, 28)})
+    [move] = result["moves"]
+    assert (move["decision"], move["drop"]["player_id"], move["drop"]["basis"], move["drop"]["role"]) == ("ADD_DROP", "def", "rest_of_season", "REPLACED_STARTER")
+    assert not released(result)
+
+
+@pytest.mark.parametrize("wr5_ros,pool", [(ros_range("WR", 2, 1, 3), WR_POOL), (ros_range("WR", 28, 26, 30), WR_POOL), (ros_range("WR", 28, 26, 30), [])])
+def test_optional_cross_position_upgrade_never_releases_an_out_bench_player(wr5_ros, pool):
+    # Guardian repro: an OPTIONAL (overlapping ranges) DEF upgrade is neither REQUIRED/MATERIAL nor at WR, so the Out WR is kept, whatever his
+    # rest-of-season rank (WR2) or how replaceable he is.
+    result = def_upgrade(rest={"wr-5": wr5_ros}, candidates=pool)
+    [move] = [move for move in result["moves"] if move["position"] == "DEF"]
+    assert move["urgency"] == "OPTIONAL" and move["decision"] == "MONITOR" and move["drop"] is None and not released(result)
+
+
+def test_material_upgrade_releases_the_out_surplus_wr_when_wr_replacement_is_strong():
+    result = def_upgrade(week=DEF_MATERIAL_WEEK, candidates=WR_POOL)
+    [move] = [move for move in result["moves"] if move["position"] == "DEF"]
+    assert move["urgency"] == "MATERIAL" and move["decision"] == "ADD_DROP" and move["drop"]["player_id"] == "wr-5"
+    # The existing cross-position release reaches the same surplus WR first; low-cost is only the fallback.
+    assert move["drop"]["basis"] == "cross_position"
+
+
+def test_material_upgrade_without_strong_replacement_releases_only_in_the_final_week():
+    earlier = def_upgrade(week=DEF_MATERIAL_WEEK, final_week=WEEK + 1)
+    assert not released(earlier)
+    final = def_upgrade(week=DEF_MATERIAL_WEEK, final_week=WEEK)
+    [move] = final["moves"]
+    assert (move["decision"], move["state_label"]) == ("ADD_DROP", "ADD + DROP — PLAYER WHO CANNOT PLAY THIS WEEK")
+    assert (move["drop"]["player_id"], move["drop"]["basis"]) == ("wr-5", "low_week_cost")
+    assert move["drop"]["reason"].startswith("Out this week; WR depth stays at 4 of 4 after the release. This is the league's final fantasy week")
+    assert move["drop"]["surplus"] == {"position": "WR", "count": 5, "count_after": 4, "depth_target": 4}
+    assert move["value_combination"] == "LOW_COST_RELEASE" and "def, who stays on your roster" in move["impact"]
+    assert any(text.startswith("Low-cost release: wr-5 cannot play this week") for text in move["disclosures"])
+    assert {entry["player_id"]: entry["state"] for entry in final["drop_candidates"]["players"]}["wr-5"] == "VERIFIED_DROP"
+    view = player_value_context(final, final["ros_value"]["roster"]["wr-5"], "wr-5", rostered=True)
+    assert view["materiality"]["label"] == "LOW-COST RELEASE"
+
+
+@pytest.mark.parametrize("health,why", [("OUT", "Out this week"), ("IR", "On IR this week")])
+def test_same_position_optional_upgrade_releases_an_out_or_ir_bench_wr_with_strong_replacement(health, why):
+    result = wr_upgrade(bench_with("wr-5", health_state=health))
+    [move] = [move for move in result["moves"] if move["kind"] == "CURRENT_WEEK_UPGRADE"]
+    assert (move["urgency"], move["decision"], move["drop"]["player_id"], move["drop"]["basis"]) == ("OPTIONAL", "ADD_DROP", "wr-5", "low_week_cost")
+    assert move["drop"]["reason"].startswith(f"{why}; WR depth stays at 5 of 4 after the release.")
+    assert "REPLACEMENT DEPTH STRONG" in move["drop"]["reason"] and move["drop"]["replacement"]["state"] == "STRONG"
+    assert "Ranks are not compared across positions." not in move["drop"]["reason"]
+
+
+def test_same_position_low_cost_release_needs_strong_replacement_outside_the_final_week():
+    assert not released(wr_upgrade(candidates=[], final_week=WEEK + 1))
+    assert released(wr_upgrade(candidates=[], final_week=WEEK))
+
+
+def test_low_cost_release_names_the_later_weeks_given_up():
+    move = [move for move in wr_upgrade(final_week=WEEK + 1)["moves"] if move["kind"] == "CURRENT_WEEK_UPGRADE"][0]
+    assert f"Releasing him gives up whatever he could score in Week {WEEK + 1} (WR ROS ECR 28.0)." in move["drop"]["reason"]
+
+
+def test_without_a_low_cost_release_the_current_defense_rule_stands():
+    result = surplus_league(candidates=[candidate("def-free", "DEF", "NO")], week=DEF_UPGRADE_WEEK, rest=DEF_UPGRADE_ROS)
+    [move] = result["moves"]
+    assert move["decision"] == "MONITOR" and move["drop"] is None
+
+
+def test_out_bench_player_at_a_position_at_its_depth_target_is_not_released():
+    # Only four WRs (at the target of 4): a cross-position release would drop WR below target, even in the final week.
+    bench = [item for item in bench_with("wr-5", health_state="OUT") if item["player_id"] != "wr-4"]
+    assert not released(def_upgrade(bench, week=DEF_MATERIAL_WEEK, final_week=WEEK))
+
+
+@pytest.mark.parametrize("changes", [{"health_state": "QUESTIONABLE"}, {"health_state": "OUT", "health_freshness_state": "STALE"}])
+def test_questionable_or_stale_out_bench_player_keeps_the_current_rule(changes):
+    assert not released(wr_upgrade(bench_with("wr-5", **changes)))
+    assert not released(def_upgrade(bench_with("wr-5", **changes), week=DEF_MATERIAL_WEEK, final_week=WEEK))
+
+
+def test_low_cost_release_falls_back_when_post_move_lineup_safety_fails(monkeypatch):
+    import services.waiver_roster_decision as engine
+    original = engine._post_move_safety
+
+    def unsafe_for_wr5(add, member, context):
+        if member["id"] == "wr-5":
+            return {"state": "UNSAFE", "reason": "test: lineup would break"}
+        return original(add, member, context)
+    monkeypatch.setattr(engine, "_post_move_safety", unsafe_for_wr5)
+    assert not released(wr_upgrade())
+    [move] = def_upgrade(week=DEF_MATERIAL_WEEK, final_week=WEEK)["moves"]
+    assert move["drop"] is None or move["drop"]["player_id"] != "wr-5"
+
+
+def test_protected_out_bench_player_is_never_a_low_cost_release(monkeypatch):
+    import services.waiver_roster_decision as engine
+    original = engine._drop_hold
+
+    def protect_wr5(member, context):
+        if member["id"] == "wr-5":
+            return "PROTECTED", "wr-5 is protected: test protection"
+        return original(member, context)
+    monkeypatch.setattr(engine, "_drop_hold", protect_wr5)
+    assert not released(wr_upgrade()) and not released(def_upgrade(week=DEF_MATERIAL_WEEK, final_week=WEEK))
+
+
+def test_locked_or_lock_unverified_out_bench_player_is_never_a_low_cost_release():
+    # wr-5 plays for SF. Locked: SF's game kicked off. Unverified: SF has no game row at all (not a verified bye either).
+    locked = ("SF", "SEA")
+    roster_teams = [item for item in starters_core() if item["team"] in locked]
+    assert not roster_teams or all(item["player_id"] != "wr-5" for item in roster_teams)
+    assert not released(wr_upgrade(locked_games=(locked,)))
+    schedule, bye_rows = week_evidence()
+    unverified = [row for row in schedule if "SF" not in (row["home_team"], row["away_team"])]
+    result = wr_upgrade(schedule_rows=unverified)
+    assert result["ros_value"]["roster"]["wr-5"] and not released(result)
+
+
+def test_contradictory_team_needs_never_allow_a_low_cost_release():
+    roster = starters_core() + bench_with("wr-5", health_state="OUT")
+    settings = league_settings_contract({"roster_positions": [*FULL_SLOTS, "BN", "BN"], "scoring_settings": {"rec": 1}})
+    page_needs = team_needs_contract([*({"position": item["position"]} for item in roster), {"position": "RB"}], settings)
+    result = wr_upgrade(team_needs=page_needs)
+    assert result["team_needs"]["state"] == "CONTRADICTORY" and not released(result)
+    assert not released(def_upgrade(week=DEF_MATERIAL_WEEK, final_week=WEEK, team_needs=page_needs))
+
+
+def test_reserve_slot_out_player_is_never_a_low_cost_release():
+    bench = [item for item in surplus_bench() if item["player_id"] != "wr-5"] + [{**player("wr-5", "WR", "SF", starter=False, reserve=True), "health_state": "OUT"}]
+    assert not released(wr_upgrade(bench)) and not released(def_upgrade(bench, week=DEF_MATERIAL_WEEK, final_week=WEEK))
+
+
+def test_final_week_bye_bench_player_is_a_low_cost_release_only_in_the_final_week():
+    roster = surplus_bench()  # wr-5 plays for SF
+    final = def_upgrade(roster, week=DEF_MATERIAL_WEEK, byes=("SF",), final_week=WEEK)["moves"][0]
+    assert (final["drop"]["player_id"], final["drop"]["basis"]) == ("wr-5", "low_week_cost")
+    assert final["drop"]["reason"].startswith("On a verified bye in the league's final fantasy week; WR depth stays at 4 of 4")
+    earlier = def_upgrade(roster, week=DEF_MATERIAL_WEEK, byes=("SF",), final_week=WEEK + 1)["moves"][0]
+    assert (earlier.get("drop") or {}).get("basis") != "low_week_cost"
+
+
+# --- One drop judgement -----------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("scenario", ["surplus", "out", "questionable", "rb_need"])
+def test_no_player_is_both_protected_and_releasable(scenario):
+    if scenario == "surplus":
+        result = surplus_league()
+    elif scenario == "out":
+        result = surplus_league(starters_core() + bench_with("wr-5", health_state="OUT"), candidates=[candidate("def-free", "DEF", "NO")],
+                                week=DEF_UPGRADE_WEEK, rest=DEF_UPGRADE_ROS)
+    elif scenario == "questionable":
+        questionable = player("wr-1", "WR", "DAL", index=3, health="QUESTIONABLE")
+        roster = [questionable if item["player_id"] == "wr-1" else item for item in starters_core()] + surplus_bench()
+        result = surplus_league(roster)
+    else:
+        result = rb_need_league()
+    status, value_holds = result["ros_value"]["drop_status"], set(result["ros_value"]["no_same_position_upgrade"])
+    released = {(move.get("drop") or {}).get("player_id") for move in result["moves"]} - {None}
+    for entry in result["drop_candidates"]["players"]:
+        hard = (status.get(entry["player_id"]) or {}).get("state") == "PROTECTED" and entry["player_id"] not in value_holds
+        assert not (hard and entry["state"] == "RELEASABLE"), entry
+        if entry["player_id"] in released:
+            assert entry["state"] == "VERIFIED_DROP"
+    for pid in released:
+        assert pid not in result["ros_value"]["protected"]
+
+
+# --- Batch W1: FAAB budget context (factual lines; never a bid number without a basis) ---------------------------------
+def _faab_plan(final_week, week=16, remaining=37, guardrail=None):
+    from services.waiver_roster_decision import VALUE_BID_UNAVAILABLE, _plan_faab
+    decision = {"week": week, "final_week": final_week, "faab": {"state": "AVAILABLE", "remaining": remaining, "budget": 100}}
+    market = {"state": "AVAILABLE", "budget_context": {"state": "AVAILABLE", "total": 6, "distribution": {"n": 6, "median_remaining": 22}}}
+    move = {"position": "WR", "faab": guardrail or {}}
+    return _plan_faab(decision, move, market), VALUE_BID_UNAVAILABLE
+
+
+def test_faab_budget_line_states_remaining_versus_league_median_without_a_bid():
+    faab, unavailable = _faab_plan(final_week=17)
+    assert faab["budget_lines"] == ["You have $37 of $100 FAAB remaining; the league median remaining is $22 (6/6 teams verified)."]
+    assert faab["value_bid"] == unavailable and faab["guardrail"] is None
+    assert not any("bid $" in line.lower() for line in faab["budget_lines"])
+
+
+def test_faab_final_week_line_only_in_the_leagues_final_fantasy_week():
+    final, _ = _faab_plan(final_week=16, week=16)
+    assert final["budget_lines"][-1] == "This is the league's final fantasy week: unspent FAAB has no value after this week."
+    for final_week in (17, None, "16"):
+        other, _ = _faab_plan(final_week=final_week, week=16)
+        assert not any("final fantasy week" in line for line in other["budget_lines"])
+
+
+def test_faab_unverified_balance_gives_no_budget_line_and_no_bid():
+    from services.waiver_roster_decision import _plan_faab
+    faab = _plan_faab({"week": 16, "final_week": 16, "faab": {"state": "UNAVAILABLE"}}, {"position": "WR"}, {})
+    assert faab["budget_lines"] == ["This is the league's final fantasy week: unspent FAAB has no value after this week."]
+    assert faab["league_median_remaining"] is None and faab["guardrail"] is None
+
+
+def test_clear_ros_release_with_overlapping_week_ranges_says_this_week_is_a_close_call():
+    # wr-free 28 (27-29) vs wr-start 30 (29-31): the week ranges overlap (SPLIT), so the move is OPTIONAL and the impact must not claim a current-week upgrade.
+    result = decide(full_wr_roster(player("rb-bench", "RB", "BUF", starter=False)), [candidate("wr-free", "WR", "DEN")],
+                    this_week={"wr-start": rank("WR", 30), "wr-free": rank("WR", 28)},
+                    rest_of_season={"wr-start": ros("WR", 45), "wr-free": ros("WR", 30), "rb-bench": ros("RB", 90)})
+    move = result["moves"][0]
+    assert (move["decision"], move["drop"]["player_id"], move["urgency"]) == ("ADD_DROP", "wr-start", "OPTIONAL")
+    assert move["impact"] == "Clear rest-of-season upgrade over wr-start; this week is a close call"
+
+
+def test_move_checker_restates_the_priority_move_when_the_selected_player_is_its_drop():
+    import re
+    from pathlib import Path
+    from jinja2 import Environment
+    from services.waiver_roster_decision import selected_player_priority
+    result = decide(full_wr_roster(player("rb-bench", "RB", "BUF", starter=False)), [candidate("wr-free", "WR", "DEN")], this_week=WR_UPGRADE,
+                    rest_of_season={"wr-start": ros("WR", 45), "wr-free": ros("WR", 30), "rb-bench": ros("RB", 90)})
+    assert (result["moves"][0]["decision"], result["moves"][0]["drop"]["player_id"]) == ("ADD_DROP", "wr-start")
+    shared = selected_player_priority(result, "wr-start")
+    assert (shared["releases_selected"], shared["priority"], shared["add"], shared["selected_week_ecr"]) == (True, 1, "wr-free", 30.0)
+    source = (Path(__file__).resolve().parents[1] / "templates" / "waivers.html").read_text()
+    start = source.index('<article class="wda-suggestion" id="selected-waiver-primary">')
+    end = source.index("</article>", start) + len("</article>")
+    template = Environment().from_string(source[start:end])
+
+    def render(shared_view):
+        html = template.render(shared=shared_view, selected_player={"player": "wr-start", "position": "WR"}, selected_result={}, selected_comparisons=[],
+                               primary=None, selected_decision="NO_ACTIONABLE_UPGRADE", selected_secondary={}, selected_drop={}, production_label="")
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+
+    text = render(shared)
+    assert "Priority Move #1: ADD wr-free → DROP this player" in text and "NO ACTIONABLE UPGRADE" not in text
+    assert "wr-start — released by Priority Move #1 (ADD wr-free)." in text and "No drop suggested" not in text
+    assert "This-week consensus ECR 30.0" in text and "Current-horizon consensus rank unavailable" not in text
+    # A player no move releases keeps the informational no-upgrade text.
+    other = render(selected_player_priority(result, "rb-bench"))
+    assert "NO ACTIONABLE UPGRADE" in other and "DROP this player" not in other
+
+
+def test_move_checker_never_labels_a_cross_position_drops_ros_ecr_as_this_week():
+    import re
+    from pathlib import Path
+    from jinja2 import Environment
+    from services.waiver_roster_decision import selected_player_priority
+    result = surplus_league(week={"rb-5": rank("RB", 55)})
+    move = result["moves"][0]
+    assert (move["decision"], move["drop"]["player_id"], move["drop"]["basis"], move["drop"]["drop_ecr"]) == ("ADD_DROP", "rb-5", "cross_position", 42.0)
+    shared = selected_player_priority(result, "rb-5")
+    assert (shared["role"], shared["releases_selected"], shared["selected_week_ecr"]) == ("DROP", True, 55.0)
+    source = (Path(__file__).resolve().parents[1] / "templates" / "waivers.html").read_text()
+    start = source.index('<article class="wda-suggestion" id="selected-waiver-primary">')
+    template = Environment().from_string(source[start:source.index("</article>", start) + len("</article>")])
+
+    def render(view):
+        html = template.render(shared=view, selected_player={"player": "rb-5", "position": "RB"}, selected_result={}, selected_comparisons=[],
+                               primary=None, selected_decision="NO_ACTIONABLE_UPGRADE", selected_secondary={}, selected_drop={}, production_label="")
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+
+    text = render(shared)
+    assert "This-week consensus ECR 55.0" in text and "This-week consensus ECR 42" not in text
+    # Without a this-week rank on the drop-candidate row the value is None, never the ROS number.
+    result["drop_candidates"]["players"] = [{**item, "week_ecr": None} if item["player_id"] == "rb-5" else item
+                                            for item in result["drop_candidates"]["players"]]
+    unranked = selected_player_priority(result, "rb-5")
+    assert unranked["selected_week_ecr"] is None and "This-week consensus ECR" not in render(unranked)
+
+
+def test_move_checker_restates_the_move_for_a_kept_starter_and_scopes_the_production_check():
+    import re
+    from pathlib import Path
+    from jinja2 import ChainableUndefined, Environment
+    from services.waiver_roster_decision import selected_player_priority
+    from tests.test_waiver_playoff_push import candidate, decide, player, rank, ros  # the playoff-push DEF fixtures (same roster engine)
+    # Priority Move #1 adds PIT by releasing the bench DAL; the starter CIN is kept and his DEF slot is upgraded.
+    roster = [player("CIN", "DEF", "CIN", index=0), player("DAL", "DEF", "DAL", starter=False)]
+    result = decide(roster, [candidate("PIT", "DEF", "PIT"), candidate("NO", "DEF", "NO")], slots=("DEF",),
+                    this_week={"CIN": rank("DEF", 20), "DAL": rank("DEF", 25), "PIT": rank("DEF", 2), "NO": rank("DEF", 30)},
+                    rest_of_season={"CIN": ros("DEF", 12), "DAL": ros("DEF", 30), "PIT": ros("DEF", 5), "NO": ros("DEF", 3)})
+    assert [(m["decision"], m["add"]["player"], m["drop"]["player"]) for m in result["moves"] if m["decision"] == "ADD_DROP"] == [("ADD_DROP", "PIT", "DAL")]
+    source = (Path(__file__).resolve().parents[1] / "templates" / "waivers.html").read_text()
+    start = source.index("{% set primary = selected_comparisons[0] if selected_comparisons else none %}")
+    end = source.index("\n", source.index("<p><strong>What would change this:</strong>", start))
+    template = Environment(undefined=ChainableUndefined).from_string(source[start:end] + "</article></section>")
+    fallback = {"decision": "NO_ACTIONABLE_UPGRADE", "evidence_level": "INSUFFICIENT",
+                "roster_effect": "No available player has enough current candidate-specific evidence to support an upgrade over the selected player.",
+                "reasons": ["Available candidates have screening-only or insufficient evidence; none distinguishes a supported upgrade."],
+                "concerns": ["Identity, ownership, eligibility, or roster coverage evidence may be incomplete."],
+                "suggested_drop": {"reason": "No selected-player drop is supported."}}
+
+    def render(pid):
+        html = template.render(selected_priority=selected_player_priority(result, pid), selected_player={"player": pid, "position": "DEF", "player_id": pid},
+                               selected_result=fallback, decision=result, selected_comparisons=[])
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+
+    denial = re.compile(r"NO ACTIONABLE UPGRADE|none distinguishes a supported upgrade|no candidate is a verified upgrade|No selected-player drop")
+    kept = render("CIN")
+    assert "Priority Move #1: ADD PIT upgrades this player's DEF slot; this player stays on your roster (the move releases DAL)" in kept
+    assert "Suggested drop: Not this player — Priority Move #1 releases DAL." in kept and "DROP this player" not in kept
+    assert "Production check (informational; does not override Priority Moves):" in kept and not denial.search(kept)
+    released = render("DAL")
+    assert "Priority Move #1: ADD PIT → DROP this player" in released and not denial.search(released)
+    why = released[released.index("Why:"):released.index("Concern:")]
+    assert why.startswith("Why: Priority Move #1")

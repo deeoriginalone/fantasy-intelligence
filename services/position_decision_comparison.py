@@ -585,3 +585,8 @@ def read_position_evidence(connection: Any, *, season: Any, week: Any, subjects:
         base["players"][str(player_id)] = entry
     base.update(state="AVAILABLE", snap_threshold=snaps.get("threshold"), snap_blockers=list(snaps.get("blockers") or []))
     return base
+
+
+# Public names for reuse by other decision surfaces (waiver.candidate_comparison.provisional.v1); thin aliases, behavior unchanged.
+opportunity_family = _opportunity_family
+matchup_family = _matchup_family

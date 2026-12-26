@@ -25,8 +25,8 @@
   .playoff-push .push-card p,.playoff-push li{margin:5px 0;line-height:1.45}.playoff-push ul,.playoff-push ol{margin:6px 0;padding-left:20px}
   .playoff-push .push-top{border:2px solid var(--w-blue);background:var(--w-blue-bg)}
   .playoff-push .push-tag{display:inline-block;margin-right:6px;padding:1px 8px;border-radius:999px;background:var(--w-paper);color:var(--w-muted);font-size:11px;font-weight:900;letter-spacing:.05em;white-space:nowrap}
-  .playoff-push .push-tag[data-action="RECOMMENDATION"]{background:var(--w-green-bg);color:var(--w-green)}
-  .playoff-push .push-tag[data-action="PRELIMINARY RECOMMENDATION"],.playoff-push .push-tag[data-action="MONITOR"]{background:var(--w-amber-bg);color:var(--w-amber)}
+  .playoff-push .push-tag[data-action="RECOMMENDATION"]{background:var(--w-green-bg);color:#13744f}
+  .playoff-push .push-tag[data-action="PRELIMINARY RECOMMENDATION"],.playoff-push .push-tag[data-action="MONITOR"],.playoff-push .push-tag[data-action="OPTIONAL"]{background:var(--w-amber-bg);color:#8a5410}
   .playoff-push .push-tag[data-action="INFORMATIONAL WATCHLIST"]{background:var(--w-blue-bg);color:var(--w-blue)}
   .playoff-push .push-tag[data-action="BLOCKED"]{background:var(--w-red-bg);color:var(--w-red)}
   .playoff-push .push-label{font-weight:900}.playoff-push .push-deadline{font-weight:900;color:var(--w-red)}
@@ -34,6 +34,7 @@
   .playoff-push li.you{font-weight:900}
   .playoff-push .push-wide{margin:12px 0}.playoff-push h4{margin:14px 0 6px;font-size:13px;letter-spacing:.05em;color:var(--w-ink)}
   .playoff-push .push-call{padding:8px 10px;border-left:4px solid var(--w-line);background:var(--w-paper);border-radius:6px}
+  .playoff-push .push-scoring{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 14px;padding-left:20px}
   .playoff-push .push-call[data-call^="FAVORS"]{border-left-color:var(--w-green)}.playoff-push .push-call[data-call="MIXED"],.playoff-push .push-call[data-call="EVEN"]{border-left-color:var(--w-amber)}
   .playoff-push .push-warning{color:var(--w-red);font-weight:900}
   .playoff-push table{width:100%;border-collapse:collapse;margin:6px 0;font-size:13px;overflow-wrap:normal}.playoff-push caption{text-align:left;padding:2px 0 4px}
@@ -42,7 +43,7 @@
   .playoff-push thead th{font-size:12px;color:var(--w-muted)}.playoff-push tbody th{font-weight:700}
   .playoff-push tr[data-favors="EVEN"] td:last-child strong,.playoff-push tr[data-favors="WITHHELD"] td:last-child strong{color:var(--w-muted)}
   .playoff-push .push-next{padding:10px 12px;border:2px solid var(--w-blue);border-radius:10px;background:var(--w-blue-bg)}
-  @media(max-width:700px){.playoff-push .push-row{grid-template-columns:1fr}.playoff-push h2{font-size:19px}
+  @media(max-width:700px){.playoff-push .push-row,.playoff-push .push-scoring{grid-template-columns:1fr}.playoff-push h2{font-size:19px}
     .playoff-push table,.playoff-push tbody,.playoff-push tr,.playoff-push td,.playoff-push tbody th,.playoff-push caption{display:block;width:auto}
     .playoff-push thead{display:none}.playoff-push tr{padding:6px 0;border-bottom:1px solid var(--w-line)}
     .playoff-push td,.playoff-push tbody th{border:0;padding:2px 0}.playoff-push .push-matchup td{white-space:normal}.playoff-push td[data-label]::before{content:attr(data-label) ": ";color:var(--w-muted);font-size:12px}}
@@ -69,18 +70,53 @@
       {% set insured = rb.insurance|selectattr('options')|list %}{% if insured %}<details><summary>Same-team backups for your starting RBs ({{ insured|length }})</summary><ul>{% for row in insured %}<li>{{ row['for'] }} ({{ row.team }}{% if row.health_state and row.health_state != 'HEALTHY' %}, {{ row.health_state|title }}{% endif %}): {% for p in row.options %}{{ push_player(p, week) }}{{ push_role(p) }}{% if not loop.last %}<br>{% endif %}{% endfor %}</li>{% endfor %}</ul></details>{% endif %}
       {% if rb.leaders %}<details id="playoff-push-rb-leaders"><summary>Top available RBs for the playoffs ({{ rb.leaders|length }})</summary><p class="muted">{{ rb.leaders_note }}</p>
         <ol>{% for p in rb.leaders %}<li>{{ push_player(p, week) }}{{ push_games(p) }}{{ push_role(p) }}</li>{% endfor %}</ol></details>{% endif %}
+      {% set additional = push.best_additional_player %}<section class="push-card push-wide" id="playoff-push-additional-player" aria-labelledby="playoff-push-additional-player-title">
+        <h4 id="playoff-push-additional-player-title">BEST ADDITIONAL PLAYER — QB / RB / WR / TE</h4>
+        <p>{{ tag(additional.action) }} <span class="push-label">{{ additional.state_label }}:</span> {{ additional.why }}</p>
+        {% if additional.player %}<p>{{ push_player(additional.player, week) }}{% if additional.drop %} · DROP {{ additional.drop.player }} ({{ additional.drop.position }}){% endif %}</p>{% endif %}
+        <p class="muted"><strong>This week:</strong> {{ additional.week_value }} <strong>Rest of season:</strong> {{ additional.playoff_value }}</p>
+        <p class="muted"><strong>Drop safety:</strong> {{ additional.safe_drop }}</p>
+        {% if additional.alternatives %}<details><summary>Best available by position (ROS only; no cross-position comparison)</summary><ul>
+          {% for p in additional.alternatives %}<li>{{ p.position }}: {{ push_player(p, week) }}{{ push_games(p) }}</li>{% endfor %}</ul></details>{% endif %}
+      </section>
     </article>
+  {% set k = push.kicker %}<article class="push-card push-wide" id="playoff-push-kicker" aria-labelledby="playoff-push-kicker-title">
+    <h3 id="playoff-push-kicker-title">KICKER OPTIONS</h3>
+    <p>{{ tag(k.action) }} <span class="push-label">{{ k.state_label }}:</span> {{ k.text }}</p>
+    {% if k.current %}<p><span class="push-label">CURRENT KICKER:</span> {{ push_player(k.current, week) }}{{ push_games(k.current) }}</p>{% endif %}
+    {% if k.week %}<p><span class="push-label">{{ k.week.label }}:</span> {{ k.week.text }}</p>{% endif %}
+    {% if k.alternatives %}<h4>AVAILABLE KICKERS — SAME-POSITION REST-OF-SEASON CONSENSUS</h4><ol>
+      {% for p in k.alternatives %}<li>{{ push_player(p, week) }}{{ push_games(p) }}</li>{% endfor %}</ol>{% else %}<p>No available kicker has fresh rest-of-season consensus.</p>{% endif %}
+    {% if k.drop %}<p><strong>Shared move:</strong> ADD {{ k.add.player }}{% if k.drop.player %} · DROP {{ k.drop.player }}{% endif %} — {{ k.safe_drop }}</p>{% endif %}
+    <div class="muted"><strong>Sleeper league kicker scoring:</strong>
+      {% if k.scoring.rows %}<ul class="push-scoring">{% for row in k.scoring.rows %}<li>{{ row.label }}: {{ row.points }} point(s)</li>{% endfor %}</ul>
+      {% else %}<p>Unavailable; missing is not treated as zero.</p>{% endif %}
+      <p>This is the scoring configuration, not a kicker-points projection. Only provided scoring keys are shown; omitted keys are not inferred as zero.</p></div>
+    {% if k.scoring.unlabeled_count %}<p class="muted">{{ k.scoring.unlabeled_count }} other league scoring rule(s) have no readable label here and are not listed.</p>{% endif %}
+    {% if k.scoring.missing %}<p class="muted"><strong>Kicker scoring fields not present:</strong> {{ k.scoring.missing|join('; ') }}.</p>{% endif %}
+    <p class="muted"><strong>Missing evidence:</strong> {{ k.missing|join(' ') }}</p>
+    <p><span class="push-label">SAFE DROP STATUS:</span> {{ k.safe_drop }} Transactions are not submitted here.</p>
+  </article>
   <article class="push-card push-wide" id="playoff-push-def" aria-labelledby="playoff-push-def-title"><h3 id="playoff-push-def-title"><span class="num">5</span>DEFENSE OPTIONS</h3>
     {% set mx = df.matchup %}
     {% if df.current %}<p><span class="push-label">CURRENT DEFENSE:</span> {{ push_player(df.current, week) }}{{ push_games(df.current) }}</p>
-    <p id="playoff-push-def-alternative"><span class="push-label">TOP AVAILABLE ALTERNATIVE:</span> {% if df.alternative %}{{ push_player(df.alternative, week) }} — {{ mx.alternative.basis }}. Available: on no league roster in this page view's ownership check.{{ push_games(df.alternative) }}{% else %}No available defense has a fresh rest-of-season rank.{% endif %}</p>{% endif %}
+    {% set move_add = df.move_add %}
+    {% if move_add %}<p id="playoff-push-def-move"><span class="push-label">PRIORITY MOVE #{{ move_add.priority }}:</span> ADD {{ move_add.player }} — the shared waiver decision's defense move.</p>{% endif %}
+    {% if move_add and df.alternative and (df.alternative.player_id|string) == move_add.player_id %}<p class="muted" id="playoff-push-def-alternative">{{ move_add.player }} is also the top available alternative by rest-of-season consensus.{{ push_games(df.alternative) }}</p>
+    {% else %}<p id="playoff-push-def-alternative"><span class="push-label">{{ 'ALSO WATCH (INFORMATIONAL)' if move_add else 'TOP AVAILABLE ALTERNATIVE' }}:</span> {% if df.alternative %}{{ push_player(df.alternative, week) }} — {{ mx.alternative.basis }}. Available: on no league roster in this page view's ownership check.{{ push_games(df.alternative) }}{% else %}No available defense has a fresh rest-of-season rank.{% endif %}</p>{% endif %}{% endif %}
     {% if mx %}
       <p class="muted" id="playoff-push-def-source">{% if mx.state == 'AVAILABLE' %}Observed nflverse team statistics · completed games through Week {{ mx.evidence.through_week }} · published {{ mx.evidence.published }} · retrieved {{ mx.evidence.retrieved }}. Not a projection; points allowed is not available.{% elif mx.state == 'NOT_CURRENT' %}<span class="push-warning">NOT CURRENT</span> — {{ mx.reason }} The figures below are shown for reference and are not compared.{% else %}{{ mx.limitation }}{% endif %}</p>
-      {% if mx.alternative %}<div id="playoff-push-def-calls">{% for call in mx.calls %}
+      <div class="muted" id="playoff-push-def-scoring"><strong>Sleeper league D/ST scoring:</strong>
+        {% if df.scoring.rows %}<ul class="push-scoring">{% for row in df.scoring.rows %}<li>{{ row.label }}: {{ row.points }} point(s)</li>{% endfor %}</ul>
+        {% else %}<p>Unavailable; missing is not treated as zero.</p>{% endif %}
+        <p>This displays the league rules only; no projected defense points or score is derived. Only provided scoring keys are shown; omitted keys are not inferred as zero.</p></div>
+      {% if df.scoring.unlabeled_count %}<p class="muted">{{ df.scoring.unlabeled_count }} other league scoring rule(s) have no readable label here and are not listed.</p>{% endif %}
+    {% if df.scoring.missing %}<p class="muted"><strong>D/ST scoring fields not present:</strong> {{ df.scoring.missing|join('; ') }}.</p>{% endif %}
+      {% if mx.alternative %}{% if move_add and ((df.alternative or {}).player_id|default('')|string) != move_add.player_id %}<p class="muted" id="playoff-push-def-calls-scope">Informational: the observed-statistics calls below compare {{ mx.current.team }} with {{ mx.alternative.team }} only. They do not evaluate {{ move_add.player }} and do not change Priority Move #{{ move_add.priority }}.</p>{% endif %}<div id="playoff-push-def-calls">{% for call in mx.calls %}
         <p class="push-call" data-call="{{ call.state }}"><span class="push-label">{{ call.label }}{% if call.scope %} ({{ call.scope }}){% endif %}:</span> <strong>{{ call.headline }}</strong>. {{ call.text }}{% if call.expert %}<br><span class="muted">Expert view (separate from the observed statistics): {{ call.expert }}</span>{% endif %}</p>{% endfor %}</div>{% endif %}
       {% if mx.alternative and mx.state in ('AVAILABLE', 'NOT_CURRENT') %}{% set this = mx.weeks[0] %}
         <h4 id="playoff-push-def-week">WEEK {{ this.week }} MATCHUP COMPARISON</h4>
-        {% if this.indicators %}{{ indicator_table(this, mx, "Season to date and each team's last 4 completed games; (g) = games in the sample.") }}{% else %}<p>{{ this.explanation }}</p>{% endif %}
+        {% if this.indicators %}<details class="push-week-detail" id="playoff-push-def-week-table"><summary>Week {{ this.week }} observed indicators ({{ this.indicators|length }} rows)</summary>{{ indicator_table(this, mx, "Season to date and each team's last 4 completed games; (g) = games in the sample.") }}</details>{% else %}<p>{{ this.explanation }}</p>{% endif %}
         <p class="muted">Defensive touchdowns this season (shown, not compared): {% for p in mx.defenses %}{{ p.team }} {{ p.def_tds.total if p.def_tds.total is not none else 'n/a' }} in {{ p.def_tds.games }} games{% if not loop.last %} · {% endif %}{% endfor %}.</p>
         <p class="muted">Injuries — {{ mx.injury_note }} {% for team, item in mx.injuries.items() %}<strong>{{ team }}:</strong> {{ item.text }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
         <h4 id="playoff-push-def-playoffs">PLAYOFF MATCHUP COMPARISON</h4>
@@ -120,8 +156,8 @@
       <p><span class="push-label">{{ center.safe_drop.label }}</span>{% if center.safe_drop.players %}: {% for p in center.safe_drop.players %}{{ p.player }} ({{ p.position }}) — {{ p.label }}{% if not loop.last %}; {% endif %}{% endfor %}{% endif %}. {{ center.safe_drop.text }}</p>
       {% if center.safe_drop.protect %}<details><summary>Players to protect ({{ center.safe_drop.protect|length }})</summary><ul>{% for item in center.safe_drop.protect %}<li>{{ item.player }} ({{ item.position }}): {{ item.reason }}</li>{% endfor %}</ul></details>{% endif %}</div>
     <div class="push-card" id="playoff-push-faab"><h3><span class="num">7</span>FAAB CONTEXT</h3>
-      <p>{% if center.faab.state == 'AVAILABLE' %}<strong>${{ center.faab.remaining }} of ${{ center.faab.budget }} remaining</strong>{% else %}Budget unavailable{% endif %}{% if center.faab.league_median_remaining is not none %} · league median remaining ${{ center.faab.league_median_remaining }}{% endif %} · {{ center.faab.value_bid|capitalize }}.</p>
-      {% for line in center.faab.lines %}<p class="muted">{{ line }}</p>{% endfor %}<p class="muted">{{ center.faab.text }} Full history is in the League FAAB Market section below.</p></div>
+      <p>{% if center.faab.state == 'AVAILABLE' and center.faab.remaining is not none %}<strong>${{ center.faab.remaining }}{% if center.faab.budget is not none %} of ${{ center.faab.budget }}{% endif %} remaining</strong>{% else %}Budget unavailable{% endif %}{% if center.faab.league_median_remaining is not none %} · league median remaining ${{ center.faab.league_median_remaining }}{% endif %} · {{ center.faab.value_bid|capitalize }}.</p>
+      {% for line in center.faab.lines %}<p class="muted">{{ line }}</p>{% endfor %}<p class="muted">{{ center.faab.text }} Full history is in the League FAAB Market section (collapsed) further down.</p></div>
   </div>
   <div class="push-row">
     <div class="push-card" id="push-when-rankings"><h3><span class="num">8</span>WHAT CHANGES WHEN RANKINGS ARRIVE?</h3><ul>{% for item in center.changes %}<li>{{ item }}</li>{% endfor %}</ul></div>

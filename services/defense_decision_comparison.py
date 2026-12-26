@@ -589,3 +589,9 @@ def recommendation_summary(recommendation: Mapping[str, Any] | None) -> dict[str
         "projection_usable": recommendation.get("projection_usable"), "blocker": recommendation.get("blocker"),
         "projection_threshold_id": PROJECTION_THRESHOLD_ID,
     }
+
+
+# Public names for reuse by other decision surfaces (waiver.candidate_comparison.provisional.v1); thin aliases, behavior unchanged.
+expert_input = _expert_input
+forecast_family = _forecast_family
+decide_families = _decide

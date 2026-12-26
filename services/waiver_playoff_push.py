@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from services.game_lock import _display_zone, kickoff_display
+from services.league_scoring import rule_group
 from services.team_codes import canonical_team
 from services.team_defense_evidence import defense_matchup_view
 from services.waiver_roster_decision import (CURRENT_WEEK_NOT_YET_PUBLISHED, VALUE_BID_UNAVAILABLE, consensus_rank, normalize_position,
@@ -30,16 +31,52 @@ ROS_ORDER_NOTE = "Ordered by fresh rest-of-season consensus (positional ECR, low
 # INSUFFICIENT -> NO RECOMMENDATION, CONTRADICTORY or unsafe -> BLOCKED, plus the engine's MONITOR and screening-only watchlists.
 RECOMMENDATION, PRELIMINARY, WATCHLIST, MONITOR, NO_RECOMMENDATION, BLOCKED = (
     "RECOMMENDATION", "PRELIMINARY RECOMMENDATION", "INFORMATIONAL WATCHLIST", "MONITOR", "NO RECOMMENDATION", "BLOCKED")
-ACTION_STATES = (RECOMMENDATION, PRELIMINARY, WATCHLIST, MONITOR, NO_RECOMMENDATION, BLOCKED)
+# The Top Priority tag for an executable engine move whose urgency is OPTIONAL (a close call), so the tag follows the move's urgency.
+OPTIONAL_MOVE = "OPTIONAL"
+ACTION_STATES = (RECOMMENDATION, PRELIMINARY, OPTIONAL_MOVE, WATCHLIST, MONITOR, NO_RECOMMENDATION, BLOCKED)
 CALL_ACTIONS = {"SUPPORTED": RECOMMENDATION, "MONITOR": MONITOR, "SCREENING": WATCHLIST, "BLOCKED": BLOCKED}
 NO_SAFE_DROP = "NO SAFE DROP VERIFIED"
 DEADLINE_NOT_VERIFIED = "DEADLINE NOT VERIFIED — CHECK SLEEPER"
 DEFENSE_STATS_MISSING = ("2026 team-defense and opponent-offense statistics (sacks, takeaways, sacks allowed, giveaways) are not stored for this "
                          "season yet, so no defensive matchup is compared.")
+SKILL_POSITIONS = ("QB", "RB", "WR", "TE")
+HOLD_EXTRA_DEFENSE = "ADD AN EXTRA PLAYOFF DEFENSE"
+PLAYOFF_DEFENSE_OPTION = "PLAYOFF DEFENSE TO WATCH"
+DEFENSE_SCORING_FIELDS = (
+    ("pts_allow_0", "Points allowed: 0"),
+    ("pts_allow_1_6", "Points allowed: 1-6"),
+    ("pts_allow_7_13", "Points allowed: 7-13"),
+    ("pts_allow_14_20", "Points allowed: 14-20"),
+    ("pts_allow_21_27", "Points allowed: 21-27"),
+    ("pts_allow_28_34", "Points allowed: 28-34"),
+    ("pts_allow_35p", "Points allowed: 35+"),
+    ("sack", "Sack"),
+    ("int", "Interception"),
+    ("fum_rec", "Fumble recovery"),
+    ("def_td", "Defensive touchdown"),
+    ("safe", "Safety"),
+    ("blk_kick", "Blocked kick"),
+)
+KICKER_SCORING_FIELDS = (
+    ("fgm_0_19", "Field goal: 0-19 yards"),
+    ("fgm_20_29", "Field goal: 20-29 yards"),
+    ("fgm_30_39", "Field goal: 30-39 yards"),
+    ("fgm_40_49", "Field goal: 40-49 yards"),
+    ("fgm_50_59", "Field goal: 50-59 yards"),
+    ("xpm", "Extra point made"),
+)
+
+
+def _move_action(move: Mapping[str, Any] | None) -> str:
+    """The one tag for an executable Priority Move wherever it is restated: RECOMMENDATION for a required or material move, else OPTIONAL."""
+    return RECOMMENDATION if (move or {}).get("urgency") in ("REQUIRED", "MATERIAL") else OPTIONAL_MOVE
 
 
 def _action(call: Mapping[str, Any] | None) -> str:
-    """The action state of a restated call; anything that is not an executable, monitored, screening, or blocked call recommends nothing."""
+    """The action state of a restated call; anything that is not an executable, monitored, screening, or blocked call recommends nothing.
+    A call that restates an executable Priority Move carries that move's urgency tag."""
+    if (call or {}).get("state") == "SUPPORTED" and "urgency" in (call or {}):
+        return _move_action(call)
     return CALL_ACTIONS.get((call or {}).get("state"), NO_RECOMMENDATION)
 
 
@@ -84,6 +121,31 @@ def waiver_deadline(history: Mapping[str, Any] | None) -> dict[str, Any]:
     return {**view, "recent_runs": [kickoff_display(stamp) for stamp in recent[:3]], "pattern": pattern}
 
 
+def _ecr(value: Any) -> str | None:
+    """A consensus rank formatted to one decimal, or None when it is missing or not a number (never raises on a string or bool)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return f"{float(value):.1f}"
+    except (TypeError, ValueError):
+        return None
+
+
+def final_fantasy_week(settings: Mapping[str, Any] | None, bracket: Sequence[Mapping[str, Any]] | None = None) -> int | None:
+    """The league's last fantasy week (its championship week), only for one-week playoff rounds (playoff_round_type 0): from Sleeper's bracket
+    rounds when available, otherwise from the playoff team count. Any other format, or missing settings, returns None (never guessed)."""
+    settings = settings if isinstance(settings, Mapping) else {}
+    start, teams = _int(settings.get("playoff_week_start")), _int(settings.get("playoff_teams"))
+    if not start or settings.get("playoff_round_type") != 0:
+        return None
+    rounds = {_int(match.get("r")) for match in bracket or [] if isinstance(match, Mapping) and _int(match.get("r"))}
+    if rounds:
+        return start + max(rounds) - 1
+    if not teams or teams < 2:
+        return None
+    return start + max(1, (teams - 1).bit_length()) - 1
+
+
 def _int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -121,7 +183,7 @@ def _standings(users, rosters) -> list[dict[str, Any]] | None:
     return rows or None
 
 
-def _bracket(bracket, owner_id, settings) -> dict[str, Any]:
+def _bracket(bracket, owner_id, settings, week=None) -> dict[str, Any]:
     start, teams, round_type = _int(settings.get("playoff_week_start")), _int(settings.get("playoff_teams")), settings.get("playoff_round_type")
     matches = [match for match in bracket or [] if isinstance(match, Mapping) and _int(match.get("r"))]
     rounds = sorted({match["r"] for match in matches})
@@ -137,16 +199,19 @@ def _bracket(bracket, owner_id, settings) -> dict[str, Any]:
     first_week = round_weeks.get(2 if position == "BYE" else 1) if position != "OUTSIDE" else None
     view.update(state="AVAILABLE", position=position, byes=len(seeded), first_game_week=first_week)
     final_after = f" Seeding is final after Week {start - 1}." if start else ""
+    # Once the playoffs have started the bracket is seeded, so it is no longer described as provisional standings.
+    started = bool(start and week and week >= start)
+    source = "Sleeper's playoff bracket" if started else "Sleeper's provisional bracket (current standings)"
     if position == "BYE":
-        text = ("Sleeper's provisional bracket (current standings) gives you a first-round bye"
+        text = (f"{source} {'gave' if started else 'gives'} you a first-round bye"
                 + (f": Week {round_weeks.get(1)} off, first playoff game Week {first_week}" if first_week and round_weeks.get(1) else "") + ".")
     elif position == "ROUND_1":
-        text = "Sleeper's provisional bracket (current standings) has you playing in the first round" + (f" (Week {first_week})" if first_week else "") + "."
+        text = f"{source} {'placed' if started else 'has'} you in the first round" + (f" (Week {first_week})" if first_week else "") + "."
     else:
-        text = "Sleeper's provisional bracket (current standings) does not include your team."
+        text = f"{source} does not include your team."
     if view["championship_week"]:
         text += f" Championship: Week {view['championship_week']}."
-    return {**view, "text": text + final_after}
+    return {**view, "text": text + ("" if started else final_after)}
 
 
 def _opponent(matchups, owner_id, standings) -> dict[str, Any]:
@@ -287,7 +352,8 @@ def _week_call(decision, position, label) -> dict[str, Any]:
         else:
             text = (f"No add is supported yet (Priority Move #{move.get('priority')} is monitored): "
                     + str(move.get("monitor_detail") or move.get("why") or "see Priority Moves."))
-        return {"state": "SUPPORTED" if executable else "MONITOR", "label": label, "player": add.get("player") if executable else None, "text": text}
+        return {"state": "SUPPORTED" if executable else "MONITOR", "label": label, "player": add.get("player") if executable else None, "text": text,
+                "urgency": move.get("urgency")}
     summary = (decision.get("positions") or {}).get(position) or {}
     status, reason = summary.get("status"), summary.get("reason")
     if status == "INSUFFICIENT_EVIDENCE" and evidence.get("this_week_blocker") == CURRENT_WEEK_NOT_YET_PUBLISHED:
@@ -300,6 +366,181 @@ def _week_call(decision, position, label) -> dict[str, Any]:
     if status == "BLOCKED":
         return {"state": "BLOCKED", "label": label, "player": None, "text": "Withheld: a hard safety check failed."}
     return {"state": "NOT_SUPPORTED", "label": label, "player": None, "text": f"Not supported: {reason or 'no current-week comparison was completed.'}"}
+
+
+# Readable labels for common Sleeper K/DEF scoring keys outside the fixed field lists (key-literal ranges; nothing is inferred).
+EXTRA_SCORING_LABELS = {
+    "fgm_60p": "Field goal: 60+ yards", "fgm_50p": "Field goal: 50+ yards", "fgm": "Field goal made", "fgm_yds": "Field goal yards",
+    "fgmiss": "Missed field goal", "xpmiss": "Missed extra point", "pts_allow": "Points allowed (per point)", "yds_allow": "Yards allowed (per yard)",
+    "def_st_td": "Special-teams touchdown", "def_st_fum_rec": "Special-teams fumble recovery", "def_st_ff": "Special-teams forced fumble",
+    "ff": "Forced fumble", "def_2pt": "Defensive two-point return", "def_kr_td": "Kick-return touchdown", "def_pr_td": "Punt-return touchdown",
+    "def_4_and_stop": "Fourth-down stop", "def_3_and_out": "Three-and-out", "tkl_loss": "Tackle for loss", "qb_hit": "QB hit",
+}
+
+
+def _scoring_label(key: str, labels: Mapping[str, str]) -> str | None:
+    """A manager-readable label for a scoring key, or None when there is none (the key is then omitted, never shown raw)."""
+    if key in labels:
+        return labels[key]
+    if key in EXTRA_SCORING_LABELS:
+        return EXTRA_SCORING_LABELS[key]
+    for prefix, name in (("yds_allow_", "Yards allowed"), ("pts_allow_", "Points allowed"), ("fgmiss_", "Missed field goal"), ("fgm_", "Field goal")):
+        if key.startswith(prefix):
+            span = key[len(prefix):]
+            unit = " yards" if prefix in ("fgm_", "fgmiss_") else ""
+            if span.endswith("p") and span[:-1].isdigit():
+                return f"{name}: {span[:-1]}+{unit}"
+            low, _, high = span.partition("_")
+            if low.isdigit() and high.isdigit():
+                return f"{name}: {low}-{high}{unit}"
+    return None
+
+
+def _scoring_rows(settings: Mapping[str, Any] | None, fields: Sequence[tuple[str, str]], group: str) -> dict[str, Any]:
+    settings = settings if isinstance(settings, Mapping) else {}
+    labels = dict(fields)
+    rules = [(str(key), value) for key, value in settings.items() if rule_group(str(key)) == group]
+    order = {key: index for index, (key, _) in enumerate(fields)}
+    rules.sort(key=lambda item: (item[0] not in order, order.get(item[0], len(order)), item[0]))
+    # A key worth zero points changes no score, so it is not listed (its absence is not "missing": the league sets it to 0). Only the labelled
+    # points-allowed tier ladder keeps its zero rows, so that ladder has no gap. Keys without a readable label are omitted, never shown raw.
+    ladder = {key for key, _ in fields if key.startswith("pts_allow_")}
+    rows, unlabeled = [], 0
+    for key, value in rules:
+        if value is None or (value == 0 and key not in ladder):
+            continue
+        label = _scoring_label(key, labels)
+        if label is None:
+            unlabeled += 1
+            continue
+        rows.append({"label": label, "points": value})
+    missing = [label for key, label in fields if settings.get(key) is None]
+    state = "UNAVAILABLE" if not settings else "AVAILABLE" if not missing else "PARTIAL"
+    return {"state": state, "rows": rows, "missing": missing, "unlabeled_count": unlabeled}
+
+
+def _best_additional_player(ctx: _Context) -> dict[str, Any]:
+    """Restate only a shared QB/RB/WR/TE move; otherwise show a position-separated ROS shortlist without ranking across positions."""
+    moves = [move for move in ctx.decision.get("moves") or []
+             if move.get("position") in SKILL_POSITIONS and move.get("kind") in ("MUST_FILL", "CURRENT_WEEK_UPGRADE", "DEPTH_UPGRADE")]
+    move = next((item for item in moves if item.get("decision") in ("ADD", "ADD_DROP")), None)
+    if move:
+        add = move.get("add") or {}
+        position = normalize_position(add.get("position") or move.get("position"))
+        player = ctx.player({**add, "position": position}, rostered=False)
+        drop = move.get("drop") or None
+        week_rank = _ecr((add.get("rank") or {}).get("ecr"))
+        current_week = (f"Week {ctx.week} consensus ECR {week_rank} (lower is better)." if week_rank is not None
+                        else (ctx.decision.get("evidence") or {}).get("this_week_reason") or "This-week consensus rank unavailable.")
+        ros_value = _ecr((add.get("ros_value") or {}).get("ros_ecr"))
+        rest_of_season = (f"Rest-of-season consensus ECR {ros_value} (position-specific; lower is better)." if ros_value is not None
+                          else "Rest-of-season consensus is unavailable.")
+        return {
+            "action": _move_action(move), "state_label": "VERIFIED RECOMMENDATION", "player": player,
+            "drop": {"player": drop.get("player"), "position": drop.get("position")} if drop else None,
+            "priority": move.get("priority"), "why": move.get("why") or "See the shared Priority Move.",
+            "week_value": current_week, "playoff_value": rest_of_season,
+            "safe_drop": (f"Verified by Priority Move #{move.get('priority')}." if drop else "No release needed: the shared move uses an open roster spot."),
+        }
+
+    monitored = next((item for item in moves if item.get("decision") == "MONITOR"), None)
+    alternatives = []
+    for position in SKILL_POSITIONS:
+        pool = ctx.ros_pool(position)
+        if pool:
+            player = ctx.player(pool[0], rostered=False)
+            alternatives.append(player)
+
+    if monitored:
+        add = monitored.get("add") or {}
+        return {
+            "action": MONITOR, "state_label": "MONITOR", "player": ctx.player(add, rostered=False) if add else None,
+            "drop": None, "priority": monitored.get("priority"),
+            "why": monitored.get("monitor_detail") or monitored.get("why") or "The shared decision is monitoring this option.",
+            "week_value": (ctx.decision.get("evidence") or {}).get("this_week_reason") or "See the shared Priority Move.",
+            "playoff_value": (monitored.get("rest_of_season") or {}).get("text") or "Rest-of-season value is unavailable.",
+            "safe_drop": "No release is authorized by a monitored move.", "alternatives": alternatives,
+        }
+
+    evidence = ctx.decision.get("evidence") or {}
+    if evidence.get("this_week_blocker") == CURRENT_WEEK_NOT_YET_PUBLISHED:
+        why = (f"Week {ctx.week} consensus ranks are not published. Fresh rest-of-season options are shown by position below, "
+               f"but they do not establish a Week {ctx.week} lineup or FLEX upgrade.")
+    else:
+        why = "The shared waiver decision has no executable QB, RB, WR, or TE Priority Move."
+    return {"action": NO_RECOMMENDATION, "state_label": "NO UPGRADE VERIFIED", "player": None, "drop": None, "priority": None,
+            "why": why, "week_value": evidence.get("this_week_reason") or "No supported current-week comparison.",
+            "playoff_value": "Rest-of-season options below are separate by position; no cross-position rank or value is inferred.",
+            "safe_drop": "No additional add beyond the Priority Moves.", "alternatives": alternatives}
+
+
+def _kicker(ctx: _Context, roster: Sequence[Mapping[str, Any]] | None, scoring_settings: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Show same-position kicker context, actual league scoring, and only the shared decision's executable move."""
+    mine = [player for player in roster or [] if normalize_position(player.get("position")) == "K"]
+    current = next((player for player in mine if player.get("is_starter") is True), mine[0] if mine else None)
+    current_view = ctx.player(current, rostered=True) if current else None
+    alternatives = [ctx.player(item, rostered=False) for item in ctx.ros_pool("K")[:3]]
+    best = alternatives[0] if alternatives else None
+    decision = ctx.decision
+    week_call = _week_call(decision, "K", f"BEST KICKER FOR WEEK {ctx.week}")
+    moves = [move for move in decision.get("moves") or []
+             if move.get("position") == "K" and move.get("kind") in ("MUST_FILL", "CURRENT_WEEK_UPGRADE", "DEPTH_UPGRADE")]
+    move = next((item for item in moves if item.get("decision") in ("ADD", "ADD_DROP")), None)
+    monitored = next((item for item in moves if item.get("decision") == "MONITOR"), None)
+    current_rank = (ctx.ros_roster.get(str(current.get("player_id"))) or {}) if current else {}
+    best_rank = (ctx.ros_candidates.get(str(best.get("player_id"))) or {}) if best else {}
+    comparison = ros_materiality(best_rank, current_rank, candidate_name=(best or {}).get("player"), roster_name=(current or {}).get("player")) if best and current else None
+    drop_status = ((decision.get("ros_value") or {}).get("drop_status") or {}).get(str((current or {}).get("player_id"))) or {}
+
+    if move:
+        add, drop = move.get("add") or {}, move.get("drop") or {}
+        action, state_label = _move_action(move), "VERIFIED RECOMMENDATION"
+        text = f"Priority Move #{move.get('priority')}: ADD {add.get('player')}" + (
+            f" · DROP {drop.get('player')}" if drop else " (open roster spot)") + "."
+        safe_drop = f"Verified by Priority Move #{move.get('priority')}." if drop else "No release needed: the shared move uses an open roster spot."
+    elif monitored:
+        action, state_label = MONITOR, "MONITOR"
+        text = monitored.get("monitor_detail") or monitored.get("why") or "The shared decision is monitoring this kicker option."
+        safe_drop = "No release is authorized by a monitored move."
+    elif current and not ctx.week_ranks and comparison and comparison.get("state") == "CLEAR_EDGE":
+        action, state_label = PRELIMINARY, "PRELIMINARY PLAYOFF OPTION"
+        text = (f"{best['player']} has a clear rest-of-season consensus edge over {current['player']}, but the Week {ctx.week} ranking check is missing. "
+                "This is not an executable add/drop.")
+        safe_drop = drop_status.get("reason") or "No release is authorized by the shared decision."
+    elif current and ctx.week_ranks and week_call.get("state") == "HOLD":
+        action, state_label = NO_RECOMMENDATION, "NO UPGRADE VERIFIED"
+        text = f"KEEP {current['player']}: {week_call['text']}"
+        safe_drop = drop_status.get("reason") or "The shared decision does not authorize releasing your kicker."
+    elif current and current_rank.get("evidence_state") == "RANKED":
+        action, state_label = NO_RECOMMENDATION, "NO UPGRADE VERIFIED"
+        if best and comparison:
+            text = (f"KEEP {current['player']} for now. {best['player']} is the highest-ranked available kicker by fresh rest-of-season consensus, "
+                    f"but {comparison.get('reason') or 'does not establish a clear upgrade'}")
+        else:
+            text = f"KEEP {current['player']} for now: no available kicker has a fresh rest-of-season rank that establishes an upgrade."
+        if not ctx.week_ranks:
+            text += f" Week {ctx.week} consensus ranks are not published yet."
+        safe_drop = drop_status.get("reason") or "No release is authorized by the shared decision."
+    else:
+        action, state_label = NO_RECOMMENDATION, "INSUFFICIENT EVIDENCE"
+        text = "No kicker change is supported: a current kicker or fresh same-position rest-of-season comparison is unavailable."
+        safe_drop = "No release is authorized by the shared decision."
+
+    scoring = _scoring_rows(scoring_settings, KICKER_SCORING_FIELDS, "K")
+    missing = []
+    if not ctx.week_ranks:
+        missing.append(f"Week {ctx.week} kicker consensus ranks are unavailable.")
+    if any(game["week"] > ctx.week for game in (current_view or {}).get("playoff_games") or []):
+        missing.append("A separate kicker ranking for the championship week is not available in the current-week source.")
+    missing.extend(("Kicker-specific recent field-goal and extra-point attempts are not part of this comparison.",
+                    "Game weather and wind are not part of this comparison."))
+    return {
+        "action": action, "state_label": state_label, "text": text, "current": current_view, "week": week_call,
+        "add": {"player": (move.get("add") or {}).get("player")} if move else None,
+        "drop": {"player": (move.get("drop") or {}).get("player")} if move and move.get("drop") else None,
+        "alternatives": alternatives, "comparison": comparison, "safe_drop": safe_drop, "scoring": scoring,
+        "missing": missing, "submits_transactions": False,
+    }
 
 
 def _rest_of_season_call(decision, position, label) -> dict[str, Any]:
@@ -378,7 +619,7 @@ def _rb_need(decision, week, ranks_ready) -> dict[str, Any]:
     fills = [move for move in decision.get("moves") or [] if move.get("kind") == "MUST_FILL" and move.get("position") == "RB"]
     if fills:
         move = fills[0]
-        return {"label": "RB ADD NEEDED", "action": RECOMMENDATION if move.get("decision") in ("ADD", "ADD_DROP") else MONITOR,
+        return {"label": "RB ADD NEEDED", "action": _move_action(move) if move.get("decision") in ("ADD", "ADD_DROP") else MONITOR,
                 "text": f"Priority Move #{move.get('priority')} ({move.get('state_label')}): {move.get('why') or move.get('monitor_detail') or 'a required RB slot needs a player.'}"}
     watch = [item for item in decision.get("health_watch") or [] if item.get("position") == "RB"]
     uncovered = [item for item in watch if not item.get("backups")]
@@ -400,7 +641,7 @@ def _defense(ctx, roster, *, playoffs=None, schedule_rows=None, catalog=None, ev
     current_view = ctx.player(current, rostered=True) if current else None
     current_value = ctx.ros_roster.get(str(current.get("player_id"))) if current else None
     board = []
-    for entry in ctx.ros_pool("DEF")[:6]:
+    for entry in ctx.ros_pool("DEF"):
         view = ctx.player(entry, rostered=False)
         if current_value:
             materiality = ros_materiality(entry, current_value, candidate_name=entry.get("player"), roster_name=current.get("player"))
@@ -421,7 +662,8 @@ def _defense(ctx, roster, *, playoffs=None, schedule_rows=None, catalog=None, ev
                         "text": f"No available defense is clearly ahead of {current.get('player')} for the rest of the season (expert ranges overlap or trail)."}
     else:
         playoff_call = {"state": "NOT_SUPPORTED", "label": "BEST DEFENSE FOR THE PLAYOFFS", "player": None, "text": "No rostered defense was found to compare."}
-    releasable = [entry for entry in (decision.get("drop_candidates") or {}).get("players") or [] if entry.get("state") in ("VERIFIED_DROP", "RELEASABLE")]
+    # Bench releases still free after the Priority Moves: a drop an executable move already takes is never offered again.
+    releasable = _spare_releases(decision)
     stash_call = ({"state": "COST", "label": "BEST DEFENSE TO STASH", "player": None,
                    "text": "Holding a second defense needs a bench release; the engine lists these as releasable: "
                            + ", ".join(f"{entry['player']} ({entry['position']})" for entry in releasable[:3]) + ". Weigh that cost before stashing."}
@@ -433,7 +675,8 @@ def _defense(ctx, roster, *, playoffs=None, schedule_rows=None, catalog=None, ev
     if current:
         status = ((decision.get("ros_value") or {}).get("drop_status") or {}).get(str(current.get("player_id"))) or {}
         if move and (move.get("drop") or {}).get("player_id") == str(current.get("player_id")):
-            keep.update(state="REPLACE", text=f"Replace: Priority Move #{move.get('priority')} adds {(move.get('add') or {}).get('player')} and releases {current.get('player')}.")
+            keep.update(state="REPLACE", label=f"{str(current.get('player')).upper()}: RELEASED",
+                        text=f"Replace: Priority Move #{move.get('priority')} adds {(move.get('add') or {}).get('player')} and releases {current.get('player')}.")
         elif move:
             keep.update(state="KEEP", text=f"KEEP. Priority Move #{move.get('priority')} adds {(move.get('add') or {}).get('player')} without releasing {current.get('player')}.")
         else:
@@ -451,7 +694,8 @@ def _defense(ctx, roster, *, playoffs=None, schedule_rows=None, catalog=None, ev
                                                              "(informational; they never change this option)"]}
              if matchup and matchup["state"] == "AVAILABLE" else
              {"missing": [matchup["limitation"] if matchup and matchup["state"] != "UNAVAILABLE" else DEFENSE_STATS_MISSING], "evidence": []})
-    options = _defense_options(ctx, current, current_view, week_call, playoff_call, clearly, releasable, move, stats) if current else []
+    others = [player.get("player") for player in mine if player is not current and player.get("player")]
+    options = _defense_options(ctx, current, current_view, week_call, playoff_call, clearly, releasable, move, stats, others=others) if current else []
     name = (current or {}).get("player")
     if move:
         dropped = (move.get("drop") or {}).get("player")
@@ -466,7 +710,10 @@ def _defense(ctx, roster, *, playoffs=None, schedule_rows=None, catalog=None, ev
         safe_drop = "No rostered defense was found."
     return {"current": current_view, "week": week_call, "playoffs": playoff_call, "stash": stash_call, "keep": keep, "board": board,
             "board_note": ROS_ORDER_NOTE, "market": ctx.market_line("DEF"), "options": options, "alternative": alternative, "matchup": matchup,
-            "safe_drop": safe_drop, "next_action": _defense_next_action(ctx, current, options, move, matchup, alternative, bool(clearly))}
+            "safe_drop": safe_drop, "next_action": _defense_next_action(ctx, current, options, move, matchup, alternative, bool(clearly)),
+            # The shared Priority Move's defense add, so the card names it as the move and any other defense only as "also watch".
+            "move_add": ({"priority": move.get("priority"), "player": (move.get("add") or {}).get("player"),
+                          "player_id": str((move.get("add") or {}).get("player_id") or "")} if move else None)}
 
 
 def _defense_matchup(ctx, current, view, alternative, clear, playoff_call, playoffs, schedule_rows, catalog, evidence) -> dict[str, Any]:
@@ -476,7 +723,7 @@ def _defense_matchup(ctx, current, view, alternative, clear, playoff_call, playo
              else "the highest-ranked available defense for the rest of the season, not clearly ahead of yours" if alternative else None)
 
     def ranks(item):
-        return f"{item['player']} {item['week_ecr']:.1f}" if item.get("week_ecr") is not None else f"{item['player']} unranked"
+        return f"{item['player']} {_ecr(item.get('week_ecr'))}" if _ecr(item.get("week_ecr")) is not None else f"{item['player']} unranked"
 
     if ctx.week_ranks:
         week_expert = f"Week {week} expert ranks (ECR, lower is better): " + "; ".join(ranks(item) for item in (view, alternative) if item) + "."
@@ -516,9 +763,8 @@ def _defense_next_action(ctx, current, options, move, matchup, alternative, clea
     week, name = ctx.week, current.get("player")
     if move:
         add, drop = (move.get("add") or {}).get("player"), (move.get("drop") or {}).get("player")
-        return {"action": RECOMMENDATION, "text": f"Priority Move #{move.get('priority')}: ADD {add}" + (f" · DROP {drop}" if drop else "")
-                                                  + ". Its details are in the Waiver Plan below."}
-    add = next((option for option in options if option["option"] == "ADD A PLAYOFF DEFENSE"), None)
+        return {"action": _move_action(move), "text": f"Priority Move #{move.get('priority')}: ADD {add}" + (f" · DROP {drop}" if drop else "") + "."}
+    add = next((option for option in options if option["option"] == PLAYOFF_DEFENSE_OPTION), None)
     observed = _observed_sentence(matchup)
     if add and add["action"] == PRELIMINARY:
         expert = f" Expert rest-of-season consensus favors {add['player']}." if clear else ""
@@ -531,8 +777,8 @@ def _defense_next_action(ctx, current, options, move, matchup, alternative, clea
     return {"action": (keep or {}).get("action", NO_RECOMMENDATION), "text": f"{(keep or {}).get('summary') or f'Keep {name}.'} {observed}".strip()}
 
 
-def _defense_options(ctx, current, view, week_call, playoff_call, clearly, releasable, move, stats=None) -> list[dict[str, Any]]:
-    """KEEP, REPLACE FOR THIS WEEK, ADD A PLAYOFF DEFENSE, and HOLD TWO DEFENSES, each restated from the decision with its evidence, gaps,
+def _defense_options(ctx, current, view, week_call, playoff_call, clearly, releasable, move, stats=None, others=()) -> list[dict[str, Any]]:
+    """KEEP, REPLACE FOR THIS WEEK, PLAYOFF DEFENSE TO WATCH, and the extra-defense watchlist, each restated from the decision with its evidence, gaps,
     roster cost, and drop safety. Only the decision's own moves are RECOMMENDATIONs; a clear rest-of-season edge is at most PRELIMINARY
     while this week's ranks are missing, and nothing here releases a protected player. `stats` only adds the observed team statistics' evidence
     line and gaps; it never changes an action."""
@@ -547,12 +793,13 @@ def _defense_options(ctx, current, view, week_call, playoff_call, clearly, relea
         return ", ".join(f"W{game['week']} {game['text']}" for game in item.get("playoff_games") or []) or "playoff schedule unavailable"
 
     def this_week(item):
-        rank = (f"Week {week} ECR {item['week_ecr']:.1f}" if item.get("week_ecr") is not None
+        rank = (f"Week {week} ECR {_ecr(item.get('week_ecr'))}" if _ecr(item.get("week_ecr")) is not None
                 else f"unranked in Week {week}" if ranks_ready else f"no Week {week} rank yet")
         return f"{item['player']} {item.get('week_game') or '(game unavailable)'} · {rank}"
 
     def rest(item):
-        value = f"ROS ECR {item['ros_ecr']:.1f}" + (f" (experts {item['ros_range']})" if item.get("ros_range") else "") if item.get("ros_ecr") is not None else "no fresh ROS rank"
+        value = (f"ROS ECR {_ecr(item.get('ros_ecr'))}" + (f" (experts {item['ros_range']})" if item.get("ros_range") else "")
+                 if _ecr(item.get("ros_ecr")) is not None else "no fresh ROS rank")
         return f"{item['player']}: {value} · playoff weeks {games(item)}"
 
     week_missing = [] if ranks_ready else [f"Week {week} defense consensus ranks" + (" (not published yet)" if waiting else "")]
@@ -563,18 +810,37 @@ def _defense_options(ctx, current, view, week_call, playoff_call, clearly, relea
     keep_summary = (f"Priority Move #{move.get('priority')} replaces {name}." if engine
                     else f"Keep {name}: it ranks ahead of every ranked available defense this week." if week_call["state"] == "HOLD"
                     else f"Keep {name} for now and watch for Week {week} ranks: no replacement is verified yet.")
-    if engine and best and str((move.get("add") or {}).get("player_id")) == str(best.get("player_id")):
+    covers_best = bool(move and best and str((move.get("add") or {}).get("player_id")) == str(best.get("player_id")))
+    # The extra-defense card pairs only a clearly-ahead defense that is neither held after the Priority Move nor the move's own add.
+    held_after = _defenses_after_move(name, others, move)
+    extra = next((row for row in clearly if row.get("player") not in held_after
+                  and str(row.get("player_id")) != str(((move or {}).get("add") or {}).get("player_id"))), None)
+    if engine and covers_best:
         add_action, add_summary, add_blocker = NO_RECOMMENDATION, f"Covered by Priority Move #{move.get('priority')} (the REPLACE option).", None
+    elif engine and best:
+        add_action, add_blocker = WATCHLIST, None
+        add_summary = (f"{playoff_call['text']} Priority Move #{move.get('priority')} adds {(move.get('add') or {}).get('player')} instead this week; "
+                       f"adding {best['player']} as well needs another roster spot.")
     elif ros.get("state") != "AVAILABLE" or not best:
         add_action, add_summary, add_blocker = NO_RECOMMENDATION, playoff_call["text"], None
     elif not ranks_ready:
         add_action = PRELIMINARY
         add_blocker = (f"{NO_SAFE_DROP} — releasing {name} waits for the Week {week} check, and no bench player is releasable" if not releasable
-                       else f"releasing {name} waits for the Week {week} check; a bench release ({bench}) is the HOLD TWO option")
+                       else f"releasing {name} waits for the Week {week} check; a bench release ({bench}) is the extra-defense option")
         add_summary = f"{playoff_call['text']} Not executable yet: {add_blocker}."
     else:
         add_action, add_blocker = WATCHLIST, None
         add_summary = f"{playoff_call['text']} This week's ranks do not support releasing {name}, so it stays on the watchlist."
+    if engine and not covers_best:
+        add_cost = (f"Needs a roster spot: Priority Move #{move.get('priority')} already releases {name} for {(move.get('add') or {}).get('player')}, "
+                    f"so {(best or {}).get('player') or 'another defense'} would need a bench release ({bench or 'none releasable'}).")
+    elif engine:
+        add_cost = f"Releases {name} (Priority Move #{move.get('priority')})."
+    elif not ranks_ready:
+        add_cost = f"Needs a roster spot: {name} (protected until the Week {week} check) or a bench player ({bench or 'none releasable'})."
+    else:
+        add_cost = (f"Needs a roster spot: this week's ranks do not verify releasing {name}, so a bench player ({bench or 'none releasable'}) "
+                    "would have to go.")
     options = [
         {"option": f"KEEP {str(name).upper()}", "action": keep_action, "summary": keep_summary, "immediate": this_week(view), "playoff": rest(view),
          "evidence": ["The shared waiver decision's protection rule for your starting defense", f"Stored NFL schedule: {name} {view.get('week_game') or '(game unavailable)'}",
@@ -582,25 +848,40 @@ def _defense_options(ctx, current, view, week_call, playoff_call, clearly, relea
          "missing": week_missing + stats["missing"], "roster_cost": "None.", "safe_drop": "Not needed."},
         {"option": f"REPLACE {str(name).upper()} FOR WEEK {week}", "action": _action(week_call), "summary": week_call["text"],
          "immediate": (f"Priority Move #{move.get('priority')} adds {(move.get('add') or {}).get('player')} this week." if engine else this_week(view)),
-         "playoff": "Week-only option; the playoff view is the ADD A PLAYOFF DEFENSE option.",
+         "playoff": "Week-only option; the playoff view is the PLAYOFF DEFENSE TO WATCH option.",
          "evidence": ([f"Week {week} defense consensus ranks"] if ranks_ready else [f"Stored NFL schedule for Week {week}"]) + stats["evidence"],
          "missing": week_missing + stats["missing"], "roster_cost": f"Releases {name}.",
          "safe_drop": f"Verified by Priority Move #{move.get('priority')}." if engine else f"{NO_SAFE_DROP}: {protected}"},
-        {"option": "ADD A PLAYOFF DEFENSE", "action": add_action, "summary": add_summary, "blocker": add_blocker, "player": (best or {}).get("player"),
+        {"option": PLAYOFF_DEFENSE_OPTION, "action": add_action, "summary": add_summary, "blocker": add_blocker, "player": (best or {}).get("player"),
          "immediate": this_week(best) if best else "No candidate is clearly ahead.", "playoff": f"{rest(best)}. Compared with your {rest(view)}" if best else rest(view),
          "evidence": ([f"Fresh rest-of-season consensus (published {ros.get('source_date')}): every published expert ranks {best['player']} ahead of {name}"]
                       if best and ros.get("state") == "AVAILABLE" else ["Rest-of-season consensus"]) + stats["evidence"],
          "missing": week_missing + stats["missing"],
-         "roster_cost": f"Needs a roster spot: {name} (protected until the Week {week} check) or a bench player ({bench or 'none releasable'}).",
-         "safe_drop": f"Verified by Priority Move #{move.get('priority')}." if engine else (f"Bench release possible: {bench}." if releasable else no_bench)},
-        {"option": "HOLD TWO DEFENSES", "action": WATCHLIST if releasable and best else NO_RECOMMENDATION,
-         "summary": (f"Possible only by releasing a bench player ({bench}); a second defense scores only in weeks you start it." if releasable
+         "roster_cost": add_cost,
+         "safe_drop": (f"Verified by Priority Move #{move.get('priority')}." if engine and covers_best
+                       else f"Bench release possible: {bench}." if releasable else no_bench)},
+        {"option": HOLD_EXTRA_DEFENSE + (" — WATCHLIST" if releasable and extra else ""), "action": WATCHLIST if releasable and extra else NO_RECOMMENDATION,
+         "summary": (_hold_outcomes(extra, releasable, held_after, (move or {}).get("drop")) if releasable and extra
+                     else f"Covered by Priority Move #{move.get('priority')}, which adds {best['player']}; no other defense is clearly ahead to pair with it."
+                     if best and not extra and move
+                     else f"Possible only by releasing a bench player ({bench}); an extra defense scores only in weeks you start it." if releasable
                      else f"Not supported: holding a second defense needs a bench release. {no_bench}"),
-         "immediate": "No change to this week's starter.", "playoff": f"Adds {best['player']} beside {name}." if best else "No defense is clearly ahead to pair with yours.",
+         "immediate": "No change to this week's starter.",
+         "playoff": f"Adds {extra['player']} beside {_joined(held_after)}." if extra and held_after else "No other defense is clearly ahead to pair with yours.",
          "evidence": ["The shared waiver decision's drop candidates"], "missing": [] if releasable else ["A verified bench release"],
          "roster_cost": f"Releases a bench player ({bench})." if releasable else "Would weaken your bench: no bench player is releasable.",
          "safe_drop": f"Bench release possible: {bench}." if releasable else no_bench},
     ]
+    if engine:
+        # The decision releases the current defense: its card states that release (never KEEP), and keeping it means skipping the move.
+        number, added = move.get("priority"), (move.get("add") or {}).get("player")
+        reason = (move.get("drop") or {}).get("reason")
+        options[0].update(option=f"{str(name).upper()} — RELEASED BY PRIORITY MOVE #{number}", action=NO_RECOMMENDATION,
+                          summary=f"Not kept: Priority Move #{number} releases {name} to add {added}. Keeping {name} means skipping that move.",
+                          evidence=[f"Priority Move #{number}: {reason}" if reason else f"Priority Move #{number} releases {name}",
+                                    f"Stored NFL schedule: {name} {view.get('week_game') or '(game unavailable)'}", *stats["evidence"]],
+                          roster_cost=f"Keeping {name} means skipping Priority Move #{number} (ADD {added}).",
+                          safe_drop=f"{name} is the verified release in Priority Move #{number}.")
     if move and not engine:
         # The decision's defense move keeps the current defense (it releases another player or uses an open roster spot), so every option
         # restates that move; none may describe releasing the current defense.
@@ -612,7 +893,7 @@ def _defense_options(ctx, current, view, week_call, playoff_call, clearly, relea
             # A this-week move puts the added defense in the lineup slot: that is the Week N replacement, while the current defense stays rostered.
             slot, why = move.get("slot") or "DEF", f" {move['why']}" if move.get("why") else ""
             options[0].update(action=NO_RECOMMENDATION, summary=f"{name} stays on your roster: Priority Move #{number} adds {added} {via} to take your {slot} slot in Week {week}.")
-            options[1].update(action=RECOMMENDATION, summary=f"Week {week}: Priority Move #{number} adds {added} {via} to take your {slot} slot; {name} stays on your roster.{why}",
+            options[1].update(action=_move_action(move), summary=f"Week {week}: Priority Move #{number} adds {added} {via} to take your {slot} slot; {name} stays on your roster.{why}",
                               immediate=f"Priority Move #{number} adds {added} this week.", roster_cost=cost, safe_drop=verified)
         else:
             options[0].update(action=NO_RECOMMENDATION, summary=f"{covered} No separate action is needed for {name}.")
@@ -620,10 +901,67 @@ def _defense_options(ctx, current, view, week_call, playoff_call, clearly, relea
                               roster_cost=f"None: {name} is not released.", safe_drop="Not needed.")
         if best and str((move.get("add") or {}).get("player_id")) == str(best.get("player_id")):
             options[2].update(action=NO_RECOMMENDATION, summary=f"Covered: {covered}", blocker=None, roster_cost=cost, safe_drop=verified)
-        options[3].update(action=NO_RECOMMENDATION, summary=f"Covered: {covered} You would hold {added} and {name}.",
-                          immediate=f"Priority Move #{number} adds {added} this week.", playoff=f"Holds {added} and {name}.", missing=[],
+        # Every defense still rostered after the move is listed (a third rostered defense is not hidden).
+        held = [added, name, *(other for other in others if other != dropped)]
+        held_text = ", ".join(held[:-1]) + f" and {held[-1]}"
+        options[3].update(option=HOLD_EXTRA_DEFENSE, action=NO_RECOMMENDATION, summary=f"Covered: {covered} You would hold {held_text}.",
+                          immediate=f"Priority Move #{number} adds {added} this week.", playoff=f"Holds {held_text}.", missing=[],
                           roster_cost=cost, safe_drop=verified)
     return options
+
+
+def _defenses_after_move(name, others, move) -> list[str]:
+    """The defenses rostered after the shared Priority Move: its released player removed, its added defense included."""
+    move = move or {}
+    dropped, add = (move.get("drop") or {}).get("player"), move.get("add") or {}
+    held = [player for player in [name, *others] if player and player != dropped]
+    if add.get("player") and normalize_position(add.get("position") or move.get("position")) == "DEF" and add["player"] not in held:
+        held.insert(0, add["player"])
+    return held
+
+
+def _joined(names) -> str:
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" and {names[-1]}"
+
+
+def _releasable(decision) -> list[dict[str, Any]]:
+    """The engine's drop candidates that are verified or releasable (one drop judgement)."""
+    return [entry for entry in (decision.get("drop_candidates") or {}).get("players") or [] if entry.get("state") in ("VERIFIED_DROP", "RELEASABLE")]
+
+
+def _move_drop_ids(decision) -> set[str]:
+    """Players an executable Priority Move already releases."""
+    return {str((move.get("drop") or {}).get("player_id")) for move in decision.get("moves") or []
+            if move.get("decision") in ("ADD", "ADD_DROP") and move.get("drop")}
+
+
+def _spare_releases(decision) -> list[dict[str, Any]]:
+    """Releasable bench players still free after the Priority Moves; a move's own drop is never offered for another add."""
+    used = _move_drop_ids(decision)
+    return [entry for entry in _releasable(decision) if str(entry.get("player_id")) not in used]
+
+
+def _hold_outcomes(best, releasable, held_after_move, move_drop=None) -> str:
+    """One stated outcome per bench release the engine lists (on the roster after the Priority Move); no option is chosen or recommended.
+    A defense is never paired with itself or with one already held or being added."""
+    joined = _joined
+    if not best or best["player"] in held_after_move:
+        return "No other defense is clearly ahead to pair with the defenses you hold. Not checked by the waiver engine — not a recommendation."
+    lines = []
+    for entry in releasable[:3]:
+        player = entry.get("player")
+        if not player or str(entry.get("player_id")) == str((move_drop or {}).get("player_id") or "-"):
+            continue  # the Priority Move's own release is already reflected in held_after_move
+        held = [*(name for name in held_after_move if name != player), best["player"]]
+        lines.append(f"release {player} ({entry.get('position')}) → you hold {joined(held)} ({len(held)} defense{'s' if len(held) != 1 else ''})")
+    if not lines:
+        return (f"No bench release left after the Priority Moves, so {best['player']} cannot be added beside the defenses you hold. "
+                "Not checked by the waiver engine — not a recommendation.")
+    outcomes = "; ".join(lines)
+    return (outcomes[0].upper() + outcomes[1:] + ". ") + (
+        f"Adding {best['player']} needs one of these bench releases; an extra defense scores only in weeks you start it. "
+        "Not checked by the waiver engine — not a recommendation.")
 
 
 def _roster_plan(decision, roster, schedule, playoff_weeks) -> dict[str, Any]:
@@ -640,12 +978,18 @@ def _roster_plan(decision, roster, schedule, playoff_weeks) -> dict[str, Any]:
             weaknesses.append(f"{position} depth is below its target ({need.get('rostered_or_eligible')} rostered vs a target of {need.get('depth_target')}).")
     statuses = (decision.get("ros_value") or {}).get("drop_status") or {}
     bench = [player for player in roster if player.get("is_starter") is False]
+    releasable = _spare_releases(decision)
+    # One drop judgement: a player the engine lists as releasable, or a move releases, is never also listed as a player to protect.
+    released = {str(entry.get("player_id")) for entry in _releasable(decision)} | {str((move.get("drop") or {}).get("player_id"))
+                                                                                    for move in decision.get("moves") or [] if move.get("drop")}
     protect = [{"player": player.get("player"), "position": normalize_position(player.get("position")), "reason": statuses[str(player.get("player_id"))].get("reason")}
-               for player in bench if (statuses.get(str(player.get("player_id"))) or {}).get("state") == "PROTECTED"]
-    releasable = [entry for entry in (decision.get("drop_candidates") or {}).get("players") or [] if entry.get("state") in ("VERIFIED_DROP", "RELEASABLE")]
-    flexibility = (f"{len(releasable)} bench player(s) are releasable by the engine's rules: "
+               for player in bench if (statuses.get(str(player.get("player_id"))) or {}).get("state") == "PROTECTED"
+               and str(player.get("player_id")) not in released]
+    used = _move_drop_ids(decision)
+    flexibility = (f"{len(releasable)} bench player(s) are releasable by the engine's rules{' after the Priority Moves' if used else ''}: "
                    + ", ".join(f"{entry['player']} ({entry['position']})" for entry in releasable) + "."
-                   if releasable else "No bench player is verified as releasable, so an add needs a same-position upgrade the engine verifies.")
+                   if releasable else "No bench release left after the Priority Moves." if used
+                   else "No bench player is verified as releasable, so an add needs a same-position upgrade the engine verifies.")
     stored = [week for week in playoff_weeks if week in schedule["weeks"]]
     byes = {week: sorted(schedule["teams"] - {team for (team, game_week) in schedule["games"] if game_week == week}) for week in stored}
     if not playoff_weeks:
@@ -681,9 +1025,11 @@ def build_playoff_push(*, decision: Mapping[str, Any] | None, league: Mapping[st
     owner_id = owner_roster_id(users, rosters)
     standings = _standings(users, rosters)
     me = next((row for row in standings or [] if row["roster_id"] == owner_id), None) if owner_id is not None else None
-    playoffs = _bracket(bracket, owner_id, settings)
+    playoffs = _bracket(bracket, owner_id, settings, week)
     start = playoffs["playoff_week_start"]
-    playoff_weeks = [int(value) for value in playoffs["round_weeks"].values()]
+    # Only the fantasy weeks still ahead: past rounds and weeks after the league's final (championship) week are excluded.
+    last = playoffs.get("championship_week")
+    playoff_weeks = sorted(int(value) for value in playoffs["round_weeks"].values() if int(value) >= int(week) and (last is None or int(value) <= int(last)))
     if start and week == start - 1:
         phase, title = "FINAL_REGULAR_SEASON_WEEK", f"PLAYOFF PUSH: WEEK {week}"
     elif start and week >= start:
@@ -722,7 +1068,7 @@ def build_playoff_push(*, decision: Mapping[str, Any] | None, league: Mapping[st
     if executable:
         move = executable[0]
         now = f"Priority Move #{move.get('priority')}: ADD {(move.get('add') or {}).get('player')}" + (
-            f" · DROP {(move.get('drop') or {}).get('player')}" if move.get("drop") else " (open roster spot)") + ". Details are in the Waiver Plan below."
+            f" · DROP {(move.get('drop') or {}).get('player')}" if move.get("drop") else " (open roster spot)") + "."
     elif evidence.get("this_week_blocker") == CURRENT_WEEK_NOT_YET_PUBLISHED and verdict.get("state") == "INSUFFICIENT_EVIDENCE":
         now = (f"No waiver claim is supported yet: Week {week} consensus ranks are not published, and rest-of-season evidence supports no move "
                "on its own. The ranks are picked up automatically every six hours, or press Refresh Waiver Intelligence to check now.")
@@ -730,7 +1076,10 @@ def build_playoff_push(*, decision: Mapping[str, Any] | None, league: Mapping[st
         now = f"{verdict.get('headline') or 'No supported move'}: {verdict.get('detail') or ''}".rstrip(": ")
     faab = decision.get("faab") or {}
     running_backs = _running_backs(ctx, roster, facts, catalog, owner_ids)
+    best_additional_player = _best_additional_player(ctx)
+    kicker = _kicker(ctx, roster, (league or {}).get("scoring_settings"))
     defense = _defense(ctx, roster, playoffs=playoffs, schedule_rows=schedule_rows, catalog=catalog, evidence=defense_evidence)
+    defense["scoring"] = _scoring_rows((league or {}).get("scoring_settings"), DEFENSE_SCORING_FIELDS, "DEF")
     plan = _roster_plan(decision, roster, schedule, playoff_weeks)
     opponent = _opponent(matchups, owner_id, standings)
     faab_view = {"state": faab.get("state"), "remaining": faab.get("remaining"), "budget": faab.get("budget"), "value_bid": VALUE_BID_UNAVAILABLE,
@@ -745,7 +1094,8 @@ def build_playoff_push(*, decision: Mapping[str, Any] | None, league: Mapping[st
         "record": me, "opponent": opponent, "playoffs": playoffs, "race": race,
         "race_rule": "Sorted by record, then points for.",
         "now": now, "risks": risks or ["No starter is on a bye or carries an injury designation this week."], "readiness": readiness,
-        "running_backs": running_backs, "defense": defense, "plan": plan, "faab": faab_view, "playoff_weeks": playoff_weeks,
+        "running_backs": running_backs, "best_additional_player": best_additional_player, "kicker": kicker,
+        "defense": defense, "plan": plan, "faab": faab_view, "playoff_weeks": playoff_weeks,
         "action_center": center,
     }
 
@@ -761,10 +1111,10 @@ def _action_center(*, decision, week, phase, playoffs, opponent, me, running_bac
     moves = decision.get("moves") or []
     executable = [move for move in moves if move.get("decision") in ("ADD", "ADD_DROP")]
     monitored = [move for move in moves if move.get("decision") == "MONITOR"]
-    add_playoff = next((option for option in defense.get("options") or [] if option["option"] == "ADD A PLAYOFF DEFENSE"), None)
+    add_playoff = next((option for option in defense.get("options") or [] if option["option"] == PLAYOFF_DEFENSE_OPTION), None)
     watch = decision.get("health_watch") or []
     if executable:
-        top = {"action": RECOMMENDATION, "text": now}
+        top = {"action": _move_action(executable[0]), "text": now}
     elif add_playoff and add_playoff["action"] == PRELIMINARY:
         current = (defense.get("current") or {}).get("player")
         top = {"action": PRELIMINARY,
@@ -808,7 +1158,11 @@ def _action_center(*, decision, week, phase, playoffs, opponent, me, running_bac
     else:
         objective = f"Win Week {week}."
     facts = [text for text in ((f"Record {me['record']}" if me else None), (f"vs {opponent['text']}" if opponent.get("state") == "AVAILABLE" else None)) if text]
-    releasable = [entry for entry in (decision.get("drop_candidates") or {}).get("players") or [] if entry.get("state") in ("VERIFIED_DROP", "RELEASABLE")]
+    # A drop an executable Priority Move already takes is listed as that move's release, never as a further spare release.
+    move_drops = {str((move.get("drop") or {}).get("player_id")): move.get("priority") for move in decision.get("moves") or []
+                  if move.get("decision") in ("ADD", "ADD_DROP") and move.get("drop")}
+    releasable = [{**entry, "label": f"Released by Priority Move #{move_drops[str(entry.get('player_id'))]}"}
+                  if str(entry.get("player_id")) in move_drops else entry for entry in _releasable(decision)]
     return {
         "title": "PRE-WAIVER ACTION CENTER", "transition": "RANKINGS_AVAILABLE" if ranks_ready else "WAITING_FOR_RANKINGS" if waiting else "RANKINGS_UNAVAILABLE",
         "objective": {"text": objective, "facts": facts}, "deadline": deadline, "top": top,

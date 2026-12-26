@@ -1479,7 +1479,7 @@ def waiver_route_week_evidence():
     return schedule, byes
 
 
-def render_waiver_route(monkeypatch, *, rosters_available=True, disable_comparison=False, candidate_health=None, include_missing_candidate=False, ranking_source_verified=False, extra_candidate_count=0, production_rows=None, faab_settings=None, consensus=None, request_method="GET", testing=True, selected_player_id=None, extra_rostered_player=None, selected_focus="all", extra_pool_candidates=(), explain_player=None, roster_positions=None, schedule_rows=(), bye_rows=(), catalog_records=None, other_roster_players=(), catalog_available=True, local_rows=(), league_overrides=None, roster_overrides=None, market_rows=None, role_reads=None, extra_nflverse_ids=()):
+def render_waiver_route(monkeypatch, *, rosters_available=True, disable_comparison=False, candidate_health=None, include_missing_candidate=False, ranking_source_verified=False, extra_candidate_count=0, production_rows=None, faab_settings=None, consensus=None, request_method="GET", testing=True, selected_player_id=None, extra_rostered_player=None, selected_focus="all", extra_pool_candidates=(), explain_player=None, roster_positions=None, schedule_rows=(), bye_rows=(), catalog_records=None, other_roster_players=(), catalog_available=True, local_rows=(), league_overrides=None, roster_overrides=None, market_rows=None, role_reads=None, extra_nflverse_ids=(), app_config=None):
     from flask import Flask
     import owner_operations
     catalog = {
@@ -1616,6 +1616,7 @@ def render_waiver_route(monkeypatch, *, rosters_available=True, disable_comparis
         NFLVERSE_PLAYER_METADATA=[{"gsis_id": "gsis-wr", "player_id": "gsis-wr"}, {"gsis_id": "gsis-owned", "player_id": "gsis-owned"}, *([{"gsis_id": extra_rostered_player["gsis_id"], "player_id": extra_rostered_player["gsis_id"]}] if extra_rostered_player and extra_rostered_player.get("gsis_id") else []), *({"gsis_id": gsis, "player_id": gsis} for gsis in extra_nflverse_ids)],
         NFLVERSE_PLAYER_METADATA_LINEAGE={"source": "nflverse", "source_authority": "automated:nflverse", "artifact_id": "players", "version": "v1", "retrieved_at": COMPARISON_NOW, "coverage_state": "COMPLETE"},
     )
+    app.config.update(app_config or {})
     app.register_blueprint(blueprint)
     if consensus is not None:
         app.config["DYNASTYPROCESS_RANKINGS"] = consensus
@@ -1672,13 +1673,15 @@ def test_waiver_route_missing_cache_refreshes_once_and_discloses_failure(monkeyp
     assert "No current verified ranks" in html
 
 
-def test_waiver_route_renders_the_playoff_push_first_without_live_sleeper_reads_under_test(monkeypatch):
+def test_waiver_route_renders_the_plan_before_the_playoff_push_without_live_sleeper_reads_under_test(monkeypatch):
     response, captured = render_waiver_route(monkeypatch)
     html = response.get_data(as_text=True)
     push = captured["waiver_playoff_push"]
     assert response.status_code == 200 and captured["push_reads"] == []
     assert (push["contract_id"], push["submits_transactions"], push["faab"]["value_bid"]) == ("waiver.playoff_push.v1", False, "VALUE-BASED BID UNAVAILABLE")
-    assert html.index('id="waiver-playoff-push"') < html.index('id="waiver-plan"') < html.index('id="waiver-diagnostics"')
+    # Action first (Batch W1): the Waiver Plan precedes the playoff-push center; one <main> landmark per page.
+    assert html.index('id="waiver-plan"') < html.index('id="waiver-playoff-push"') < html.index('id="waiver-diagnostics"')
+    assert html.count("<main") == 1 and "Waiver Plan below" not in html
     # Without a bracket or matchups the facts stay unavailable instead of being guessed.
     assert push["playoffs"]["state"] == push["opponent"]["state"] == "UNAVAILABLE"
 
@@ -1692,7 +1695,26 @@ def test_waiver_route_reads_matchups_and_bracket_only_live(monkeypatch):
     response, captured = render_waiver_route(monkeypatch, testing=False)
 
     assert response.status_code == 200
-    assert captured["push_reads"] == [("matchups", "controlled", 3), ("bracket", "controlled")]
+    # The bracket is read once, before the waiver decision, so the decision and the playoff push share one final fantasy week.
+    assert captured["push_reads"] == [("bracket", "controlled"), ("matchups", "controlled", 3)]
+
+
+def test_waiver_route_passes_the_bracket_aware_final_week_to_the_waiver_decision(monkeypatch):
+    import owner_operations
+
+    monkeypatch.setattr(owner_operations, "get_nfl_state", lambda: {"season": 2026, "season_type": "regular", "week": 3})
+    monkeypatch.setattr(owner_operations, "read_cached_rankings", lambda *args, **kwargs: {"cache_missing": False, "horizons": {}})
+    calls = []
+
+    def final_week(settings, bracket=None):
+        calls.append(bracket)
+        return 3 if bracket is not None else 99
+    monkeypatch.setattr(owner_operations, "final_fantasy_week", final_week)
+    response, captured = render_waiver_route(monkeypatch, testing=False)
+    assert response.status_code == 200
+    # The Sleeper bracket read for the playoff push is the one the decision's final week is computed from (read once).
+    assert calls == [[]] and captured["waiver_decision"]["final_week"] == 3
+    assert [read for read in captured["push_reads"] if read[0] == "bracket"] == [("bracket", "controlled")]
 
 
 def test_waiver_route_reads_observed_team_statistics_only_from_the_stored_file_and_only_live(monkeypatch):
@@ -2032,13 +2054,15 @@ def test_waiver_route_ir_candidate_stays_informational_when_ranking_is_verified(
     assert "POTENTIAL UPGRADE" not in template
 
 
-def test_verified_zero_faab_remains_distinct_from_unavailable_faab():
+def test_legacy_suggested_faab_card_is_not_rendered():
     rendered = render_waivers(
         recommendations=[{"player": "Zero Bid", "position": "WR", "recommendation_state": "ACTIONABLE", "ownership_state": "VERIFIED", "eligibility_state": "VERIFIED", "priority_score": 0, "tier": 1, "projection": None, "faab": 0, "bid_low": 0, "bid_high": 0, "need": 0, "evidence_context": {"health_state": "HEALTHY", "health_freshness_state": "FRESH", "health_source": "Sleeper API"}}],
         preliminary_suggestions=[{"player": "Preliminary Healthy", "position": "RB", "recommendation_state": "PRELIMINARY_SUGGESTION", "recommendation_blockers": ["WAIVER_RANKING_SOURCE_UNVERIFIED"], "ownership_state": "VERIFIED", "eligibility_state": "VERIFIED", "evidence_context": {"health_state": "HEALTHY", "health_freshness_state": "FRESH", "health_source": "Sleeper API", "opportunity": {"reason": "Unavailable"}, "evidence_coverage": {"label": "Unavailable"}}}],
     )
-    assert "$0" in rendered
-    assert "Suggested FAAB" in rendered
+    # The legacy "Actionable Adds" / "Suggested FAAB" card was retired (Batch W1): FAAB is stated only by the Waiver Plan,
+    # never as an unexplained per-candidate number.
+    assert "Suggested FAAB" not in rendered
+    assert "actionable-adds-title" not in rendered
 
 
 def test_unverified_ranking_template_hides_all_authoritative_actions():
@@ -4253,9 +4277,102 @@ def test_candidate_evidence_uses_shared_team_need_and_states_ranking_authority_o
     candidate = {"player_id": "s-te-free", "player": "Free TE", "position": "TE", "need": None, "projection": None, "faab": None}
     evidence = {"allowed": True, "blockers": [], "ranking_confidence": "UNVERIFIED", "decision_evidence": {"blocker": "WAIVER_RANKING_SOURCE_UNVERIFIED"},
                 "ownership": {"source": "Sleeper API", "freshness_state": "FRESH"}, "eligibility": {"source": "Sleeper API", "freshness_state": "FRESH"}}
-    for consensus, authority in (("AVAILABLE", "Ranking authority:</strong> fresh FantasyPros consensus"), ("UNAVAILABLE", "Ranking authority unavailable:</strong> WAIVER_RANKING_SOURCE_UNVERIFIED")):
+    for consensus, authority in (("AVAILABLE", "Ranking authority:</strong> fresh FantasyPros consensus"), ("UNAVAILABLE", "Ranking authority unavailable:</strong> The local ranking table is not verified.")):
         rendered = render_waivers(waiver_evidence=evidence, wda_candidates=[candidate], waiver_team_needs=needs, waiver_decision={"evidence": {"this_week_state": consensus}})
         panel = rendered[rendered.index('<section class="card waiver-trust-panel">'):]
         assert authority in panel and "Team need: TE depth below target (1 of 2)" in panel
+        # The raw code is kept only inside the diagnostics disclosure.
+        visible = panel[:panel.index("<summary>Identity diagnostics</summary>")]
+        assert "WAIVER_RANKING_SOURCE_UNVERIFIED" not in visible and "Ranking blocker code: WAIVER_RANKING_SOURCE_UNVERIFIED" in panel
     bare = render_waivers(waiver_evidence=evidence, wda_candidates=[candidate])
     assert "Team need: Unavailable" in bare[bare.index('<section class="card waiver-trust-panel">'):]
+
+
+# --- Batch W1 / M2: the PRELIMINARY near-tie lean at the route level (WAIVER_CANDIDATE_EVIDENCE injection) ---------------------------------
+def near_tie_route(monkeypatch, reader):
+    monkeypatch.setenv("SCHEDULE_EVIDENCE_MAX_AGE_SECONDS", "86400")
+    schedule, byes = waiver_route_week_evidence()
+    return render_waiver_route(
+        monkeypatch, roster_positions=["WR", "BN", "BN"], schedule_rows=schedule, bye_rows=byes,
+        extra_pool_candidates=[{"player_id": "s-zulu", "name": "Zulu WR", "position": "WR", "team": "ARI", "projection": 90.0, "tier": 4}],
+        consensus=wr_consensus({"s-owned": (30, 25, 40), "s-wr": (10, 5, 20), "s-zulu": (11, 6, 21)}),
+        app_config={"WAIVER_CANDIDATE_EVIDENCE": reader})
+
+
+def test_waiver_route_raising_candidate_evidence_reader_sits_the_families_out_once(monkeypatch, caplog):
+    calls = []
+
+    def broken(ids, subjects):
+        calls.append(list(ids))
+        raise RuntimeError("stored usage unavailable")
+    with caplog.at_level("ERROR"):
+        response, captured = near_tie_route(monkeypatch, broken)
+    move = captured["waiver_decision"]["moves"][0]
+    lean = move["candidate_comparison"]
+    assert response.status_code == 200 and calls == [["s-wr", "s-zulu"]]
+    assert sum("evidence read failed" in record.getMessage() for record in caplog.records) == 1
+    assert {family["key"]: family["state"] for family in lean["families"]} == {"FORECAST": "VOTE", "OPPORTUNITY": "SAT_OUT", "MATCHUP": "SAT_OUT"}
+    assert (lean["state"], lean["changes_order"], move["add"]["player_id"]) == ("ECR_ORDER_STANDS", False, "s-wr")
+    html = response.get_data(as_text=True)
+    assert "PRELIMINARY — experimental equal-vote rule" in html and "stored usage unavailable" not in html
+
+
+def test_waiver_route_unresolved_candidate_identity_reaches_the_reader_without_a_gsis_id(monkeypatch):
+    seen = {}
+
+    def reader(ids, subjects):
+        seen.update(subjects)
+        # The live read builds player rows only from resolved GSIS IDs; an unresolved subject has no rows.
+        players = {pid: {"identity": {"state": subject["identity_state"], "gsis_id": subject["gsis_id"], "blockers": subject["blockers"]},
+                         "state": "UNAVAILABLE" if subject["gsis_id"] is None else "AVAILABLE", "games": []} for pid, subject in subjects.items()}
+        return {"state": "AVAILABLE", "through_week": 2, "players": players, "allowed": {"state": "UNAVAILABLE"}}
+    response, captured = near_tie_route(monkeypatch, reader)
+    assert response.status_code == 200
+    assert seen["s-zulu"] == {"gsis_id": None, "identity_state": "UNRESOLVED", "method": None, "blockers": ["GSIS_IDENTITY_MISSING"]}
+    assert seen["s-wr"]["identity_state"] == "RESOLVED" and seen["s-wr"]["gsis_id"] == "gsis-wr"
+    move = captured["waiver_decision"]["moves"][0]
+    families = {family["key"]: family["state"] for family in move["candidate_comparison"]["families"]}
+    assert families["OPPORTUNITY"] == "SAT_OUT" and move["add"]["player_id"] == "s-wr"
+
+
+def test_plan_faab_line_shows_a_verified_zero_balance_differently_from_an_unavailable_one_and_states_the_budget_once():
+    from services.waiver_roster_decision import _plan_faab
+    market = {"state": "AVAILABLE", "budget_context": {"state": "AVAILABLE", "total": 10, "distribution": {"n": 10, "median_remaining": 76}}}
+
+    def faab_line(balance):
+        faab = _plan_faab({"week": 16, "final_week": 17, "faab": balance}, {"position": "DEF"}, market)
+        html = render_waivers(waiver_manager_plan={"state": "NO_MOVE", "detail": "No supported move.", "faab": faab})
+        return html[html.index('<p id="plan-faab">'):html.index("</p>", html.index('<p id="plan-faab">'))]
+    zero = faab_line({"state": "AVAILABLE", "remaining": 0, "budget": 100})
+    unavailable = faab_line({"state": "UNAVAILABLE", "remaining": None, "budget": None})
+    assert "You have $0 of $100 FAAB remaining; the league median remaining is $76 (10/10 teams verified)." in zero
+    assert "budget is unavailable" not in zero.lower()
+    assert "Your budget is unavailable; the league median remaining is $76 (10/10 teams verified)." in unavailable and "$0" not in unavailable
+    # The budget and the median appear once in the plan line.
+    for line in (zero, unavailable):
+        assert line.count("league median remaining") == 1 and line.count("remaining") == 2 - (line is unavailable)
+
+
+def test_trust_panel_roster_fit_names_the_priority_move_instead_of_speculative_depth():
+    from jinja2 import Environment
+    source = (Path(__file__).resolve().parents[1] / "templates" / "_waiver_trust_panel.html").read_text()
+    start = source.index("<p>Roster fit:")
+    line = Environment().from_string(source[start:source.index("</p>", start) + 4])
+    speculative = {"state": "AVAILABLE", "label": "speculative depth only"}
+    added = line.render(roster_fit=speculative, shared_priority={"role": "ADD", "priority": 1, "decision": "ADD_DROP"})
+    assert added == "<p>Roster fit: Priority Move #1 add</p>"
+    # A backup claim or a monitored move does not claim to be the add; the shared roster-fit label stays.
+    for entry in ({"role": "BACKUP", "priority": 1}, {"role": "ADD", "priority": 2, "decision": "MONITOR"}, None):
+        assert line.render(roster_fit=speculative, shared_priority=entry) == "<p>Roster fit: speculative depth only</p>"
+
+
+def test_backup_wording_never_claims_no_ranked_backup_exists():
+    from jinja2 import Environment
+    source = (Path(__file__).resolve().parents[1] / "templates" / "waivers.html").read_text()
+    assert "<dt>Backup claim (if #1 fails)</dt>" in source and "<dt>Best alternative</dt>" not in source
+    start = source.index("{% set backup_count = namespace(value=0) %}")
+    snippet = Environment().from_string(source[start:source.index("</p>", start) + 4])
+    moves = [{"position": "DEF", "drop": {"player": "Los Angeles Chargers"}, "over": {"player": "Los Angeles Chargers"}, "fallbacks": []}]
+    text = snippet.render(moves=moves)
+    assert "None verified — no other available DEF ranks ahead of Los Angeles Chargers with a safe release." in text
+    assert "No ranked same-position backup" not in text
