@@ -1597,10 +1597,133 @@ def test_final_week_releases_an_out_bench_player_before_a_playable_one():
     assert move["drop"]["player_id"] == "wr4" and move["drop"]["basis"] == "low_week_cost"
 
 
-def test_final_week_cross_position_release_stays_rest_of_season_gated():
-    result = surplus_league(final_week=WEEK, rest={"te-free": ros_range("TE", 25, 24, 26), "te-alt": ros_range("TE", 26, 24, 28)})
-    move = next(move for move in result["moves"] if move["position"] == "TE")
-    assert (move["drop"] or {}).get("basis") != "cross_position"
+# --- waiver.final_week_cross_position_drop.v1 -------------------------------------------------------------------------------------------
+
+FINAL_CROSS_RULE = "waiver.final_week_cross_position_drop.v1"
+
+
+def te_hole(final_week=WEEK, *, week=None, rest=False, candidates=None, roster=None, **overrides):
+    """Full 13-player roster with an empty TE slot and no TE: five RBs and five WRs (each one above its depth target of 4)."""
+    roster = roster or [item for item in starters_core() if item["player_id"] != "te-1"] + surplus_bench()
+    this_week = {key: value for key, value in {**SURPLUS_WEEK, **(week or {})}.items() if value is not None}
+    return decide(roster, FREE_AGENTS if candidates is None else candidates, this_week=this_week, rest_of_season=SURPLUS_ROS if rest else None,
+                  slots=FULL_SLOTS, empty_slots=("TE",), final_week=final_week, **overrides)
+
+
+def te_move(result):
+    return next(move for move in result["moves"] if move["position"] == "TE")
+
+
+def unsafe_for(monkeypatch, *ids):
+    """Make the post-move lineup check fail only for the named releases (the real check runs for everyone else)."""
+    import services.waiver_roster_decision as engine
+    real = engine._post_move_safety
+
+    def patched(add, member, context):
+        return {"state": "UNSAFE", "reason": "A starting slot could not be filled."} if member["id"] in ids else real(add, member, context)
+    monkeypatch.setattr(engine, "_post_move_safety", patched)
+
+
+def test_final_week_must_fill_releases_a_surplus_bench_player_at_another_position_without_rest_of_season_evidence():
+    result = te_hole()
+    move = te_move(result)
+    assert (move["kind"], move["decision"], move["state_label"], move["value_combination"]) == ("MUST_FILL", "ADD_DROP", "ADD + DROP — CHAMPIONSHIP WEEK", "FINAL_WEEK")
+    drop = move["drop"]
+    # Worst this-week RB on the bench; RB and WR both have one spare, so POSITIONS order (RB before WR) decides — no cross-position rank comparison.
+    assert (move["add"]["player_id"], drop["player_id"], drop["basis"], drop["role"], drop["rule_id"]) == ("te-free", "rb-5", "final_week", "CROSS_POSITION_BENCH", FINAL_CROSS_RULE)
+    assert drop["cross_position_release"] is True and drop["add_ecr"] is None and drop["surplus"] == {"position": "RB", "count": 5, "count_after": 4, "depth_target": 4}
+    assert move["confidence"] == "ESTABLISHED" and drop["reason"].endswith("Ranks are not compared across positions.")
+    assert [(option["player_id"], option["blocker"]) for option in drop["cross_position"]["options"]] == [("rb-5", None), ("wr-4", None)]
+    assert any(text.startswith("Championship-week cross-position release") for text in move["disclosures"])
+    assert not any("still gated on rest-of-season" in text for text in move["disclosures"])
+    assert result["verdict"]["state"] == "ACT" and result["ros_value"]["drop_status"]["rb-5"]["state"] == "SAFE"
+    plan = build_manager_plan(result)
+    assert plan["submits_transactions"] is False and plan["best_move"]["drop"]["player_id"] == "rb-5"
+
+
+@pytest.mark.parametrize("final_week", [WEEK + 1, None])
+def test_final_week_cross_position_rule_never_applies_outside_the_final_week(final_week):
+    move = te_move(te_hole(final_week))
+    assert move["decision"] == "MONITOR" and move["drop"] is None and move["drop_blocker"] == "ROS_VALUE_UNAVAILABLE"
+    assert FINAL_CROSS_RULE not in json.dumps(move)
+
+
+def test_final_week_unranked_slot_fill_is_preliminary_and_says_why():
+    move = te_move(te_hole(week={"te-free": None}, candidates=[item for item in FREE_AGENTS if item["player_id"] != "te-alt"]))
+    assert (move["decision"], move["drop"]["rule_id"], move["confidence"]) == ("ADD_DROP", FINAL_CROSS_RULE, "PRELIMINARY")
+    assert any(text.startswith("PRELIMINARY: te-free has no current-week consensus rank") for text in move["disclosures"])
+
+
+def test_final_week_cross_position_release_skips_locked_and_protected_players(monkeypatch):
+    # Every bench RB's game has kicked off: none is released, and the WR surplus is used instead.
+    locked = te_move(te_hole(locked_games=(("ARI", "PIT"), ("MIA", "CAR"))))
+    assert locked["drop"]["player_id"] == "wr-4"
+    rb = {option["position"]: option for option in locked["drop"]["cross_position"]["options"]}["RB"]
+    assert rb["blocker"] == "PROTECTED" and "kicked off" in rb["reason"]
+    import services.waiver_roster_decision as engine
+    real = engine._drop_hold
+    monkeypatch.setattr(engine, "_drop_hold", lambda member, context: ("PROTECTED", "protected") if member["id"] == "rb-5" else real(member, context))
+    protected = te_move(te_hole())
+    assert protected["drop"]["player_id"] == "rb-4"  # the next-worst RB; rb-5 is never released
+
+
+def test_final_week_cross_position_release_keeps_every_starting_slot_fillable(monkeypatch):
+    unsafe_for(monkeypatch, "rb-3", "rb-4", "rb-5", "wr-4", "wr-5")
+    move = te_move(te_hole())
+    assert (move["decision"], move["drop"]) == ("MONITOR", None)
+    assert {option["blocker"] for option in move["cross_position"]["options"]} == {"LINEUP_COVERAGE"}
+    assert "A championship-week release at a different position was checked" in move["monitor_detail"]
+
+
+@pytest.mark.parametrize("week,kept,blocker", [
+    ({"rb-5": None}, "rb-5", None),  # unranked bench player is never treated as expendable
+    ({"rb-1": None}, None, "FINAL_WEEK_STARTER_UNRANKED"),  # an unranked RB starter: no RB can be verified as a non-starter
+    ({"rb-2": rank("RB", 50)}, None, "FINAL_WEEK_ROSTER_AHEAD_THIS_WEEK"),  # every bench RB outranks a starting RB this week
+])
+def test_final_week_cross_position_release_needs_a_ranked_non_starter(week, kept, blocker):
+    move = te_move(te_hole(week=week))
+    assert move["decision"] == "ADD_DROP" and move["drop"]["player_id"] != kept
+    if blocker:
+        assert move["drop"]["position"] == "WR"
+        assert {option["position"]: option["blocker"] for option in move["drop"]["cross_position"]["options"]}["RB"] == blocker
+    else:
+        assert move["drop"]["player_id"] == "rb-4"
+
+
+def test_final_week_cross_position_release_keeps_depth_targets():
+    roster = [item for item in starters_core() if item["player_id"] != "te-1"] + [player("rb-3", "RB", "MIA", starter=False), player("rb-4", "RB", "PIT", starter=False),
+                                                                                 player("wr-4", "WR", "NE", starter=False)]
+    move = te_move(te_hole(roster=roster))
+    assert move["decision"] == "MONITOR" and {option["blocker"] for option in move["cross_position"]["options"]} == {"DEPTH_BELOW_TARGET"}
+
+
+def test_final_week_missing_ownership_or_identity_blocks_the_add():
+    unverified = [{**item, "ownership_state": "UNVERIFIED"} if item["position"] == "TE" else item for item in FREE_AGENTS]
+    unresolved = [{**item, "identity_state": "UNRESOLVED"} if item["position"] == "TE" else item for item in FREE_AGENTS]
+    for pool in (unverified, unresolved):
+        result = te_hole(candidates=pool)
+        assert not any(move["decision"] in ("ADD", "ADD_DROP") and move["position"] == "TE" for move in result["moves"])
+
+
+@pytest.mark.parametrize("te_free,confidence", [(rank("TE", 10, expert_best_rank=9, expert_worst_rank=11), "ESTABLISHED"),
+                                                (rank("TE", 20, expert_best_rank=15, expert_worst_rank=25), "PRELIMINARY")])
+def test_final_week_upgrade_uses_a_cross_position_release_when_the_replaced_starter_cannot_go(monkeypatch, te_free, confidence):
+    # Ordinary disagreement (overlapping expert ranges) still gives a PRELIMINARY move instead of a block.
+    unsafe_for(monkeypatch, "te-1")
+    result = surplus_league(final_week=WEEK, rest=False, week={"te-free": te_free}, candidates=[item for item in FREE_AGENTS if item["player_id"] != "te-alt"])
+    move = te_move(result)
+    assert (move["kind"], move["decision"], move["drop"]["rule_id"], move["drop"]["player_id"], move["confidence"]) == (
+        "CURRENT_WEEK_UPGRADE", "ADD_DROP", FINAL_CROSS_RULE, "rb-5", confidence)
+    assert move["impact"].startswith("Championship-week upgrade over te-1, who stays on your roster")
+    if confidence == "PRELIMINARY":
+        assert any(text.startswith("PRELIMINARY: expert ranges for te-free and te-1 overlap") for text in move["disclosures"])
+
+
+def test_final_week_upgrade_without_expert_ranges_releases_nobody(monkeypatch):
+    unsafe_for(monkeypatch, "te-1")
+    week = {"te-free": rank("TE", 10, expert_best_rank=None, expert_worst_rank=None)}
+    move = te_move(surplus_league(final_week=WEEK, rest=False, week=week, candidates=[item for item in FREE_AGENTS if item["player_id"] != "te-alt"]))
+    assert (move["decision"], move["drop"]) == ("MONITOR", None) and move["cross_position"]["state"] == "NOT_SUPPORTED"
 
 
 def test_final_week_protected_starter_text_never_promises_a_rest_of_season_release():
@@ -1746,7 +1869,10 @@ def test_manager_plan_action_rows_restate_insurance_and_kickoffs_without_bids_or
     result = insured(candidates=[candidate("qb-free", "QB", "DEN")] + FREE_AGENTS, final_week=WEEK + 1)
     plan = build_manager_plan(result)
     assert plan["backup_option"]["state"] == "INSURANCE" and "alternatives — choose one, not cumulative" in " ".join(plan["who_to_drop"]["insurance"])
-    assert plan["save_faab"]["answer"] == "No"
+    # The Save FAAB row separates "a move is recommended" from "FAAB is required" and "a supported bid amount exists" (none is claimed).
+    assert plan["save_faab"]["answer"] == "Move recommended — bid not determined"
+    assert plan["save_faab"]["reason"].startswith("Priority Move #1 is recommended. Whether it needs a FAAB bid is not verified")
+    assert "Spend on" not in plan["save_faab"]["reason"] and ": yes" not in plan["save_faab"]["reason"]
     # R1 (UX B2): numbered deadlines in time order; the insured starter's kickoff is one of them.
     assert [line.split(".")[0] for line in plan["before_kickoff"]] == [str(index) for index in range(1, len(plan["before_kickoff"]) + 1)]
     assert any("qb (QB) kicks off" in line for line in plan["before_kickoff"]) and not any("Earliest relevant lock" in line for line in plan["before_kickoff"])
@@ -2041,3 +2167,28 @@ def test_r4_lineup_change_never_claims_a_passed_check_without_one():
     member = {"id": "wr-2", "name": "wr-2", "position": "WR", "lineup_slot": "WR"}
     assert _starter_lineup_change({"name": "def-free", "position": "DEF"}, member, {"active": []}, {"state": "SAFE"}) == RESET_LINE
     assert _starter_lineup_change({"name": "def-free", "position": "DEF"}, member, {"active": []}, {"state": "UNSAFE"}) is None
+
+
+def test_final_week_cross_position_release_prefers_the_larger_surplus_and_the_plan_tags_it():
+    move_result = te_hole(roster=[item for item in starters_core() if item["player_id"] != "te-1"] + surplus_bench() + [player("wr-6", "WR", "CAR", starter=False)],
+                          week={"wr-6": rank("WR", 80)})
+    move = te_move(move_result)
+    assert (move["drop"]["player_id"], move["drop"]["surplus"]["count_after"]) == ("wr-6", 5)  # WR 6→5 beats RB 5→4; ranks are not compared
+    best = build_manager_plan(move_result)["best_move"]
+    assert best["drop"]["cross_position_release"] is True and best["drop"]["basis"] == "final_week"
+
+
+def test_final_week_upgrade_tied_with_the_starter_is_not_an_upgrade(monkeypatch):
+    unsafe_for(monkeypatch, "te-1")
+    move = next((move for move in surplus_league(final_week=WEEK, rest=False, week={"te-free": SURPLUS_WEEK["te-1"]},
+                                                 candidates=[item for item in FREE_AGENTS if item["player_id"] != "te-alt"])["moves"]
+                 if move["position"] == "TE"), None)
+    assert move is None or (move["decision"] != "ADD_DROP" and move["drop"] is None)
+
+
+def test_save_faab_row_names_only_a_provisional_guardrail_never_a_bid():
+    result = te_hole()
+    result["moves"][0]["faab"] = {"state": "PROVISIONAL", "low": 1, "high": 3}
+    save = build_manager_plan(result)["save_faab"]
+    assert save["answer"] == "Move recommended — bid not determined"
+    assert "Only a provisional guardrail range exists" in save["reason"] and "not a projected winning bid" in save["reason"] and "$" not in save["reason"]

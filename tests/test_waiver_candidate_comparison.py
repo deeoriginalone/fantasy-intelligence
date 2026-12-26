@@ -44,7 +44,7 @@ HILL = rank("RB", 33.7, expert_best_rank=27, expert_worst_rank=41)
 SAMPSON = rank("RB", 34.7, expert_best_rank=28, expert_worst_rank=42)
 
 
-def rb_upgrade(reader, *, hill=HILL, sampson=SAMPSON, candidates=None, roster=None, slots=("RB",), **overrides):
+def rb_upgrade(reader, *, hill=HILL, sampson=SAMPSON, candidates=None, roster=None, slots=("RB",), bench_ranks=None, capacity=3, **overrides):
     calls = []
 
     def recording(ids):
@@ -52,7 +52,7 @@ def rb_upgrade(reader, *, hill=HILL, sampson=SAMPSON, candidates=None, roster=No
         return reader(ids) if callable(reader) else reader
     result = decide(roster or [player("rb-start", "RB", "KC", index=0)],
                     candidates or [candidate("rb-hill", "RB", HILL_TEAM), candidate("rb-sampson", "RB", SAMPSON_TEAM)],
-                    this_week={"rb-start": rank("RB", 48), "rb-hill": hill, "rb-sampson": sampson}, slots=slots, capacity=3,
+                    this_week={"rb-start": rank("RB", 48), "rb-hill": hill, "rb-sampson": sampson, **(bench_ranks or {})}, slots=slots, capacity=capacity,
                     rest_of_season={"rb-start": ros("RB", 50), "rb-hill": ros("RB", 40), "rb-sampson": ros("RB", 41)},
                     candidate_evidence_reader=recording, **overrides)
     return result, calls
@@ -230,3 +230,21 @@ def test_position_summary_names_the_lean_pick_not_the_demoted_ecr_leader():
     # Without a lean change (ECR order stands) the consensus reason is unchanged.
     plain, _ = rb_upgrade(None)
     assert plain["positions"]["RB"]["reason"] == "rb-hill ranks ahead of rb-start this week."
+
+
+def test_championship_week_lower_ecr_lean_pick_gets_a_preliminary_cross_position_release(monkeypatch):
+    # Final fantasy week: rb-sampson (lower ECR) is chosen over rb-hill on opportunity and matchup; the replaced starter can't be released,
+    # so a surplus bench WR goes instead. The lean keeps the move PRELIMINARY even though the starter edge itself is unanimous.
+    import services.waiver_roster_decision as engine
+    real = engine._post_move_safety
+    monkeypatch.setattr(engine, "_post_move_safety", lambda add, member, context: {"state": "UNSAFE", "reason": "A starting slot could not be filled."}
+                        if member["id"] == "rb-start" else real(add, member, context))
+    bench = [player(f"wr-{index}", "WR", team, starter=False) for index, team in enumerate(("NE", "SF", "MIA", "PIT", "ARI"))]
+    result, _ = rb_upgrade(evidence(), roster=[player("rb-start", "RB", "KC", index=0), *bench], capacity=6, final_week=WEEK,
+                           bench_ranks={f"wr-{index}": rank("WR", 40 + index) for index in range(5)})
+    move = result["moves"][0]
+    assert (move["add"]["player_id"], move["candidate_comparison"]["changes_order"]) == ("rb-sampson", True)
+    assert (move["decision"], move["drop"]["player_id"], move["drop"]["rule_id"], move["confidence"]) == (
+        "ADD_DROP", "wr-4", "waiver.final_week_cross_position_drop.v1", "PRELIMINARY")
+    assert move["drop"]["preliminary_reason"] == "the near-tie candidate comparison, not consensus order, put this add first"
+    assert build_manager_plan(result)["submits_transactions"] is False
