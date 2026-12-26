@@ -393,6 +393,8 @@ def attach_waiver_opportunity_identity(candidates, catalog, nflverse_records, nf
         for item in (identity_source or {}).get("mappings") or []
         if item.get("source_player_id")
     }
+    # A re-verified cached DynastyProcess copy maps IDs exactly like live; only the note differs so the manager can see it was used.
+    identity_note = (identity_source or {}).get("limitation") if (identity_source or {}).get("retrieval_mode") == "CACHED_FALLBACK" else None
     sleeper_records = []
     source_mapping_by_player = {}
     for candidate in candidates:
@@ -428,6 +430,8 @@ def attach_waiver_opportunity_identity(candidates, catalog, nflverse_records, nf
                     "identity_source": dict((identity_source or {}).get("lineage") or {}),
                     "nflverse": dict(nflverse_lineage),
                 }
+                if identity_note:
+                    candidate["opportunity_identity_note"] = identity_note
         elif str(candidate.get("player_id")) in source_mapping_by_player:
             source_mapping = source_mapping_by_player[str(candidate.get("player_id"))]
             if source_mapping.get("state") in {"AMBIGUOUS", "CONTRADICTORY"}:
@@ -1190,10 +1194,13 @@ def read_season_game_results(cur, season):
 def waiver_role_for(index, player, *, player_id=None):
     """W6 observed-role evidence for one candidate or roster player through the route's existing exact GSIS identity; informational only."""
     player = dict(player or {})
-    return role_evidence(index, player_id=player_id or player.get("player_id") or player.get("source_player_id"),
+    role = role_evidence(index, player_id=player_id or player.get("player_id") or player.get("source_player_id"),
                          opportunity_player_id=player.get("opportunity_player_id"), identity_state=player.get("opportunity_identity_state"),
                          identity_method=player.get("opportunity_identity_method"), position=player.get("position"),
                          team=player.get("nfl_team") or player.get("team"), player=player.get("player"))
+    if player.get("opportunity_identity_note"):  # display only (cached DynastyProcess identity copy)
+        role = {**role, "identity_note": player["opportunity_identity_note"]}
+    return role
 
 
 def waiver_mandatory_slot_trigger(selected_player, position, settings, need, bye_evidence=None):
@@ -2853,6 +2860,8 @@ def create_owner_operations_blueprint(
                 if item.get("opportunity_identity_state") == "RESOLVED" and item.get("opportunity_player_id"):
                     subjects[player_id] = {"gsis_id": item["opportunity_player_id"], "identity_state": "RESOLVED",
                                            "method": item.get("opportunity_identity_method") or "crosswalk", "blockers": []}
+                    if item.get("opportunity_identity_note"):
+                        subjects[player_id]["note"] = item["opportunity_identity_note"]
                 else:
                     subjects[player_id] = {"gsis_id": None, "identity_state": item.get("opportunity_identity_state") or "UNRESOLVED", "method": None,
                                            "blockers": list(item.get("opportunity_identity_blockers") or ["GSIS_IDENTITY_MISSING"])}

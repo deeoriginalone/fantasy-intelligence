@@ -325,6 +325,16 @@ def _matchup_family(views, names, evidence, position) -> dict[str, Any]:
 
 # --- pair and group ----------------------------------------------------------------------------------------------------------------------
 
+def _identity_notes(views, names, evidence) -> list[str]:
+    """Display-only identity provenance (e.g. a cached DynastyProcess copy); it never changes a vote, gate or threshold."""
+    notes = []
+    for side in ("CURRENT", "ALTERNATIVE"):
+        note = (_player_evidence(evidence, views[side]).get("identity") or {}).get("note")
+        if note:
+            notes.append(f"{names[side]} identity: {note}")
+    return notes
+
+
 def _evaluate_pair(current, alternative, *, evidence, position, season, week, now) -> dict[str, Any]:
     names = {"CURRENT": current.get("player") or "Starter", "ALTERNATIVE": alternative.get("player") or "Bench player"}
     comparison = compare_projections(current, alternative)
@@ -352,7 +362,7 @@ def _evaluate_pair(current, alternative, *, evidence, position, season, week, no
         families_compared=decision["compared"], families_voting=decision["cast"], families=families, supporting=decision["supporting"],
         against=decision["against"], uncertainty=uncertainty, projection_usable=projection["usable"],
         limitations=[EXPERIMENTAL_LIMITATION, PAST_RESULTS, MATCHUP_LABEL, f"Observed families: {NOT_A_PROJECTION}", THRESHOLD_TEXT,
-                     "Expert consensus is an ordering, never converted to points."],
+                     "Expert consensus is an ordering, never converted to points.", *_identity_notes(views, names, evidence)],
         sources={"observed": dict((evidence or {}).get("sources") or {}),
                  "projection": {"label": "Weekly projection (league-scored provider projection)", "generated_at": projection["generated_at"],
                                 "threshold_id": PROJECTION_THRESHOLD_ID}},
@@ -558,6 +568,8 @@ def read_position_evidence(connection: Any, *, season: Any, week: Any, subjects:
     for player_id, item in (subjects or {}).items():
         identity = {"state": item.get("identity_state") or "UNRESOLVED", "gsis_id": item.get("gsis_id") if str(player_id) in resolved else None,
                     "method": item.get("method"), "blockers": list(item.get("blockers") or [])}
+        if item.get("note"):
+            identity["note"] = item["note"]  # display only, e.g. a cached DynastyProcess identity copy
         entry = {"identity": identity, "state": "UNAVAILABLE", "blockers": [], "games": []}
         gsis = resolved.get(str(player_id))
         if gsis is not None:

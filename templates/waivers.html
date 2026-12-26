@@ -38,7 +38,7 @@
   {% if (role.production|default({})).text %}<p><strong>PRODUCTION (same games, kept separate from role):</strong> {{ role.production.text }}.{% if role.production.comparison %} {{ role.production.comparison }}{% endif %}</p>{% endif %}
   {% for note in role.notes|default([]) %}<p class="muted">{{ note }}</p>{% endfor %}
   {% if role.unavailable_metrics %}<p class="muted">Not available from the stored sources: {{ role.unavailable_metrics|join('; ') }}.</p>{% endif %}
-  <p class="muted">Source: {% for source in role.sources|default([]) %}{{ source.label }} — {{ source.reason }}{% if not loop.last %} · {% endif %}{% endfor %} · exact GSIS identity{% if role.identity_method %} ({{ role.identity_method }}){% endif %} · {{ role.attribution }}. Direction is the sign of change, not its size. INFORMATIONAL ONLY: it does not change a move, its order, drop safety, FAAB or confidence.</p>
+  <p class="muted">Source: {% for source in role.sources|default([]) %}{{ source.label }} — {{ source.reason }}{% if not loop.last %} · {% endif %}{% endfor %} · exact GSIS identity{% if role.identity_method %} ({{ role.identity_method }}){% endif %}{% if role.identity_note %} — {{ role.identity_note }}{% endif %} · {{ role.attribution }}. Direction is the sign of change, not its size. INFORMATIONAL ONLY: it does not change a move, its order, drop safety, FAAB or confidence.</p>
 </details>{% endmacro %}
 <main class="waiver-page" aria-labelledby="waiver-title">
   {% set preliminary_suggestions = preliminary_suggestions|default([]) %}
