@@ -1,13 +1,13 @@
 {
-  "generated_at_utc": "2026-12-08T23:57:05.083752+00:00",
+  "generated_at_utc": "2026-12-26T07:45:32.216658+00:00",
   "first_run": false,
-  "previous_manifest_generated_at_utc": "2026-11-26T00:43:08.759276+00:00",
-  "current_manifest_generated_at_utc": "2026-12-08T23:57:04.926087+00:00",
+  "previous_manifest_generated_at_utc": "2026-12-08T23:57:04.926087+00:00",
+  "current_manifest_generated_at_utc": "2026-12-26T07:45:32.055665+00:00",
   "summary": {
     "added": 0,
     "removed": 0,
-    "modified": 7,
-    "unchanged": 3
+    "modified": 8,
+    "unchanged": 2
   },
   "added": [],
   "removed": [],
@@ -15,6 +15,7 @@
     "DEVELOPMENT_ROADMAP.md",
     "IMPLEMENTATION_INVENTORY.md",
     "NEXT_SESSION_HANDOFF.md",
+    "PARITY_STATUS.md",
     "PROJECT_STATE.md",
     "PROJECT_STATUS.md",
     "REPOSITORY_CHECKPOINT.md",
@@ -22,65 +23,72 @@
   ],
   "unchanged": [
     "MIGRATIONS.md",
-    "PARITY_STATUS.md",
     "SCHEMA.md"
   ],
   "changes": [
     {
       "name": "DEVELOPMENT_ROADMAP.md",
       "change": "modified",
-      "previous_bytes": 145933,
-      "current_bytes": 161676,
-      "previous_sha256": "90f6eee4c328f3a65add29456180d66033c51ac715ad16420f1047275fe9a01d",
-      "current_sha256": "4d7a12994aa2bb7d385a2737822a8c9908f7234ba7741091ed4a388e1e62e6fa"
+      "previous_bytes": 161676,
+      "current_bytes": 165863,
+      "previous_sha256": "4d7a12994aa2bb7d385a2737822a8c9908f7234ba7741091ed4a388e1e62e6fa",
+      "current_sha256": "5c6c03c5ab67133a36ddbd532348d95a5a071861a1316d20f5034fb3b2059ddc"
     },
     {
       "name": "IMPLEMENTATION_INVENTORY.md",
       "change": "modified",
-      "previous_bytes": 3862,
-      "current_bytes": 3928,
-      "previous_sha256": "19ad2b649c79f9d498207789aa4b242dcb61d0e84f3988f18208309d56b7ad25",
-      "current_sha256": "5f943a1fee9c78e6a68183cad1d2e92494fff73ea492522d380b23a20df5b9f4"
+      "previous_bytes": 3928,
+      "current_bytes": 4049,
+      "previous_sha256": "5f943a1fee9c78e6a68183cad1d2e92494fff73ea492522d380b23a20df5b9f4",
+      "current_sha256": "25303e12689a72a6d409ac49a5afd0f17428ad19297231feb8dd536eb2f04d6d"
     },
     {
       "name": "NEXT_SESSION_HANDOFF.md",
       "change": "modified",
-      "previous_bytes": 148293,
-      "current_bytes": 165421,
-      "previous_sha256": "22390108252f1759bcba58a90d65ed2a55367c19a75328989d01dfbb8073a6ab",
-      "current_sha256": "a93032be4f8c3deeb1179a58b81572a9840dcdd8f17077b9209317e161ee660a"
+      "previous_bytes": 165421,
+      "current_bytes": 169592,
+      "previous_sha256": "a93032be4f8c3deeb1179a58b81572a9840dcdd8f17077b9209317e161ee660a",
+      "current_sha256": "14374f3c3fb22f884b7b5672d7980bf9956e71289152b7066dba2c6d3bfbccd2"
+    },
+    {
+      "name": "PARITY_STATUS.md",
+      "change": "modified",
+      "previous_bytes": 4279,
+      "current_bytes": 4323,
+      "previous_sha256": "ac775c08a73f7d0c457ea67a2eb77fdef41b841fbe7be057c8a9daf3ec75a34d",
+      "current_sha256": "a88a47143efb1f2758a90ee06ee0ebc303fb3d16d3004a9bccf6f418349b7866"
     },
     {
       "name": "PROJECT_STATE.md",
       "change": "modified",
-      "previous_bytes": 147350,
-      "current_bytes": 164478,
-      "previous_sha256": "21a6d558f1c405c74ee3acee3b6a7022e5076481c4863fe2df3c63b756192791",
-      "current_sha256": "f55d52b9bda9623038318811cbca5b5fe8bc22ad0bde9def6271e77683a72db3"
+      "previous_bytes": 164478,
+      "current_bytes": 168665,
+      "previous_sha256": "f55d52b9bda9623038318811cbca5b5fe8bc22ad0bde9def6271e77683a72db3",
+      "current_sha256": "aab116ccb51cc3cca4d0fead30efe177461a9a3cfde6c45507e3c9c91aa6279e"
     },
     {
       "name": "PROJECT_STATUS.md",
       "change": "modified",
-      "previous_bytes": 146955,
-      "current_bytes": 164083,
-      "previous_sha256": "cb0845e4407cd080cfc06c8ff9d1ccd93d0785938f937c83094c2499c1b8c954",
-      "current_sha256": "73116cd6f8d2c5df433e7f13515879a90853303563223709d4a5e844db5acf53"
+      "previous_bytes": 164083,
+      "current_bytes": 168270,
+      "previous_sha256": "73116cd6f8d2c5df433e7f13515879a90853303563223709d4a5e844db5acf53",
+      "current_sha256": "161ceb7b970995ff081b01fae8dc4fcb329aabfdce6cbb9c1f412fee1594bcbb"
     },
     {
       "name": "REPOSITORY_CHECKPOINT.md",
       "change": "modified",
-      "previous_bytes": 3286,
-      "current_bytes": 3423,
-      "previous_sha256": "10fe4e231d5fa6744715335b56c1a7f81984987ed32048464ae7da19def3fd48",
-      "current_sha256": "c2acc7b12cbdf436e62f598997feaff12282d18a434ad761206cb1a5290ae3c8"
+      "previous_bytes": 3423,
+      "current_bytes": 3363,
+      "previous_sha256": "c2acc7b12cbdf436e62f598997feaff12282d18a434ad761206cb1a5290ae3c8",
+      "current_sha256": "b7adf40cebcca8f008a5c848bfffa93b64eebead0cfc4d7826a23c43f9d02062"
     },
     {
       "name": "TEST_INVENTORY.md",
       "change": "modified",
-      "previous_bytes": 97714,
-      "current_bytes": 99144,
-      "previous_sha256": "c8815e9bc5590c0702e8a15487c85b3f2d95015be3022e5c07a0a4cb7126def3",
-      "current_sha256": "a844c6ddc19baf57b6263894150544496c4b41fdb8d43a6df0c31b81ece8156c"
+      "previous_bytes": 99144,
+      "current_bytes": 101543,
+      "previous_sha256": "a844c6ddc19baf57b6263894150544496c4b41fdb8d43a6df0c31b81ece8156c",
+      "current_sha256": "05c480c47d7f682bb62ac5247f94416c2489b6e97d7f43339138d9021b8d7557"
     }
   ]
 }

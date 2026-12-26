@@ -1,11 +1,11 @@
 # Notebook Bundle Change Report
 
-- Generated UTC: `2026-12-08T23:57:05.083752+00:00`
+- Generated UTC: `2026-12-26T07:45:32.216658+00:00`
 - First recorded bundle: `NO`
 - Added files: `0`
 - Removed files: `0`
-- Modified files: `7`
-- Unchanged files: `3`
+- Modified files: `8`
+- Unchanged files: `2`
 
 ## Added Files
 
@@ -20,6 +20,7 @@
 - `DEVELOPMENT_ROADMAP.md`
 - `IMPLEMENTATION_INVENTORY.md`
 - `NEXT_SESSION_HANDOFF.md`
+- `PARITY_STATUS.md`
 - `PROJECT_STATE.md`
 - `PROJECT_STATUS.md`
 - `REPOSITORY_CHECKPOINT.md`
@@ -28,5 +29,4 @@
 ## Unchanged Files
 
 - `MIGRATIONS.md`
-- `PARITY_STATUS.md`
 - `SCHEMA.md`

@@ -1,9 +1,9 @@
 # Canonical Memory Sync Validation
 
-- Generated UTC: `2026-12-08T23:57:05.240184+00:00`
+- Generated UTC: `2026-12-26T07:45:32.350038+00:00`
 - Result: `PASS`
 - Current branch: `test-weekly-evidence-trust`
-- Current HEAD: `48950223b699c91997b0608fb885208885ff4653`
+- Current HEAD: `582ef4f06674c5b8b97df9eb1b8e5b7672a6bc21`
 
 ## Checks
 
@@ -23,7 +23,7 @@
 - Nonempty: `YES`
 - Branch present: `YES`
 - HEAD present: `YES`
-- Next milestone: `**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**`
+- Next milestone: `**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**`
 
 ### PROJECT_STATE.md
 
@@ -31,7 +31,7 @@
 - Nonempty: `YES`
 - Branch present: `YES`
 - HEAD present: `YES`
-- Next milestone: `**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**`
+- Next milestone: `**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**`
 
 ### DEVELOPMENT_ROADMAP.md
 
@@ -39,7 +39,7 @@
 - Nonempty: `YES`
 - Branch present: `YES`
 - HEAD present: `YES`
-- Next milestone: `**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**`
+- Next milestone: `**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**`
 
 ### NEXT_SESSION_HANDOFF.md
 
@@ -47,8 +47,8 @@
 - Nonempty: `YES`
 - Branch present: `YES`
 - HEAD present: `YES`
-- Next milestone: `**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**`
+- Next milestone: `**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**`
 
 ## Extracted Milestones
 
-- `**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**`
+- `**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**`

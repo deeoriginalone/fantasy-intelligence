@@ -12,6 +12,7 @@ services/espn_player_news.py
 services/waiver_role_evidence.py
 services/integrity/__init__.py
 services/integrity/integrity_service.py
+services/defense_decision_comparison.py
 services/decision_ranking.py
 services/ux2_team_accuracy.py
 services/readiness_report_io.py
@@ -44,6 +45,7 @@ services/waiver_playoff_push.py
 services/nflverse_ingestion_validator.py
 services/opportunity_context.py
 services/lineup_evidence.py
+services/waiver_candidate_comparison.py
 services/matchup_enrichment_validator.py
 services/team_codes.py
 services/pre_decision_snapshots.py
@@ -51,6 +53,7 @@ services/schedule_bye_evidence.py
 services/team_priority.py
 services/authoritative_week.py
 services/trade_intelligence.py
+services/position_decision_comparison.py
 services/team_hardening.py
 services/sleeper_service.py
 services/model_only_future_probability.py

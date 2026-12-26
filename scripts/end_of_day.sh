@@ -65,13 +65,11 @@ if [ "$CANONICAL_RESULT" -ne 0 ]; then
 fi
 
 echo
-echo "[6/10] 
-
-echo
-echo "[Working Tree Classification]"
+echo "[6/10] Classifying working tree..."
 python tools/classify_working_tree.py
 
-Generating session recovery pack..."
+echo
+echo "Generating session recovery pack..."
 python tools/generate_session_recovery_pack.py
 
 echo

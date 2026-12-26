@@ -1,10 +1,10 @@
 {
-  "generated_at_utc": "2026-12-08T23:57:05.240184+00:00",
+  "generated_at_utc": "2026-12-26T07:45:32.350038+00:00",
   "passed": true,
   "repository": {
     "branch": "test-weekly-evidence-trust",
-    "head": "48950223b699c91997b0608fb885208885ff4653",
-    "short_head": "4895022"
+    "head": "582ef4f06674c5b8b97df9eb1b8e5b7672a6bc21",
+    "short_head": "582ef4f"
   },
   "checks": {
     "canonical_files_present": true,
@@ -18,35 +18,35 @@
   "files": {
     "PROJECT_STATUS.md": {
       "exists": true,
-      "bytes": 164083,
+      "bytes": 168270,
       "nonempty": true,
       "branch_present": true,
       "head_present": true,
-      "next_milestone": "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
+      "next_milestone": "**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**"
     },
     "PROJECT_STATE.md": {
       "exists": true,
-      "bytes": 164478,
+      "bytes": 168665,
       "nonempty": true,
       "branch_present": true,
       "head_present": true,
-      "next_milestone": "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
+      "next_milestone": "**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**"
     },
     "DEVELOPMENT_ROADMAP.md": {
       "exists": true,
-      "bytes": 161676,
+      "bytes": 165863,
       "nonempty": true,
       "branch_present": true,
       "head_present": true,
-      "next_milestone": "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
+      "next_milestone": "**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**"
     },
     "NEXT_SESSION_HANDOFF.md": {
       "exists": true,
-      "bytes": 165421,
+      "bytes": 169592,
       "nonempty": true,
       "branch_present": true,
       "head_present": true,
-      "next_milestone": "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
+      "next_milestone": "**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**"
     }
   },
   "missing_files": [],
@@ -55,7 +55,7 @@
   "head_mismatches": [],
   "missing_milestones": [],
   "unique_milestones": [
-    "**add verified points-allowed observations from completed nfl games to the waivers defense options comparison, without changing waiver ordering, safe-drop rules, faab calculations, recommendation authority, or transaction behavior.**"
+    "**validate week 17 championship waiver decisions against live week 17 rankings, bracket status, and roster state once sleeper exposes those inputs.**"
   ],
   "sensitive_findings": []
 }

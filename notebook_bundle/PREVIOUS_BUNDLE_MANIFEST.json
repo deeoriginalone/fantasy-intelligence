@@ -1,17 +1,17 @@
 {
-  "generated_at_utc": "2026-11-26T00:43:08.759276+00:00",
+  "generated_at_utc": "2026-12-08T23:57:04.926087+00:00",
   "bundle_directory": "notebook_bundle",
   "archive": "notebook_bundle.tar.gz",
   "files": [
     {
       "name": "DEVELOPMENT_ROADMAP.md",
-      "bytes": 145933,
-      "sha256": "90f6eee4c328f3a65add29456180d66033c51ac715ad16420f1047275fe9a01d"
+      "bytes": 161676,
+      "sha256": "4d7a12994aa2bb7d385a2737822a8c9908f7234ba7741091ed4a388e1e62e6fa"
     },
     {
       "name": "IMPLEMENTATION_INVENTORY.md",
-      "bytes": 3862,
-      "sha256": "19ad2b649c79f9d498207789aa4b242dcb61d0e84f3988f18208309d56b7ad25"
+      "bytes": 3928,
+      "sha256": "5f943a1fee9c78e6a68183cad1d2e92494fff73ea492522d380b23a20df5b9f4"
     },
     {
       "name": "MIGRATIONS.md",
@@ -20,8 +20,8 @@
     },
     {
       "name": "NEXT_SESSION_HANDOFF.md",
-      "bytes": 148293,
-      "sha256": "22390108252f1759bcba58a90d65ed2a55367c19a75328989d01dfbb8073a6ab"
+      "bytes": 165421,
+      "sha256": "a93032be4f8c3deeb1179a58b81572a9840dcdd8f17077b9209317e161ee660a"
     },
     {
       "name": "PARITY_STATUS.md",
@@ -30,18 +30,18 @@
     },
     {
       "name": "PROJECT_STATE.md",
-      "bytes": 147350,
-      "sha256": "21a6d558f1c405c74ee3acee3b6a7022e5076481c4863fe2df3c63b756192791"
+      "bytes": 164478,
+      "sha256": "f55d52b9bda9623038318811cbca5b5fe8bc22ad0bde9def6271e77683a72db3"
     },
     {
       "name": "PROJECT_STATUS.md",
-      "bytes": 146955,
-      "sha256": "cb0845e4407cd080cfc06c8ff9d1ccd93d0785938f937c83094c2499c1b8c954"
+      "bytes": 164083,
+      "sha256": "73116cd6f8d2c5df433e7f13515879a90853303563223709d4a5e844db5acf53"
     },
     {
       "name": "REPOSITORY_CHECKPOINT.md",
-      "bytes": 3286,
-      "sha256": "10fe4e231d5fa6744715335b56c1a7f81984987ed32048464ae7da19def3fd48"
+      "bytes": 3423,
+      "sha256": "c2acc7b12cbdf436e62f598997feaff12282d18a434ad761206cb1a5290ae3c8"
     },
     {
       "name": "SCHEMA.md",
@@ -50,8 +50,8 @@
     },
     {
       "name": "TEST_INVENTORY.md",
-      "bytes": 97714,
-      "sha256": "c8815e9bc5590c0702e8a15487c85b3f2d95015be3022e5c07a0a4cb7126def3"
+      "bytes": 99144,
+      "sha256": "a844c6ddc19baf57b6263894150544496c4b41fdb8d43a6df0c31b81ece8156c"
     }
   ]
 }

@@ -26,6 +26,7 @@
 ./venv/lib/python3.14/site-packages/psycopg/postgres.py
 ./PICKEM_POSTGRES_FIX_REPORT.txt
 ./.ai/agents/postgres_guardian.md
+./.github/agents/postgres-guardian.agent.md
 ./draft_events/__pycache__/postgres_store.cpython-314.pyc
 ./draft_events/__pycache__/postgres_test_factory.cpython-314.pyc
 ./draft_events/postgres_store.py

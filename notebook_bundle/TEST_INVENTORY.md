@@ -32,6 +32,7 @@ tests/test_integrity_integration.py
 tests/test_waiver_roster_decision.py
 tests/test_roster_reconciliation.py
 tests/test_trade_scenarios.py
+tests/test_position_decision_comparison.py
 tests/test_recommendation_explainer.py
 tests/test_opportunity_consumer_contract.py
 tests/test_ux1_dashboard_sleeper_source.py
@@ -55,6 +56,7 @@ tests/test_f3_d5_waiver_action_template.py
 tests/test_draft_hq_snapshot_integrity.py
 tests/test_matchup_enrichment_validator.py
 tests/test_schedule_bye_threshold_registry.py
+tests/test_defense_decision_comparison.py
 tests/test_f4_b_matchup_intelligence.py
 tests/test_authoritative_week.py
 tests/test_nflverse_player_metadata.py
@@ -64,6 +66,7 @@ tests/test_fantasypros_projection.py
 tests/test_phase_f2_integration.py
 tests/test_schedule_bye_source_contract.py
 tests/test_ux5_lineup_route_contract.py
+tests/conftest.py
 tests/test_opportunity_evidence.py
 tests/test_ux2_team_accuracy_template.py
 tests/test_f3_d5_waiver_action_publication.py
@@ -81,6 +84,7 @@ tests/test_monte_carlo_survival.py
 tests/test_mock_draft_state_consistency.py
 tests/test_weekly_evidence_trust_contract.py
 tests/test_f4_e_playoff_intelligence.py
+tests/test_waiver_candidate_comparison.py
 tests/test_integrity_freshness.py
 tests/test_draft_operations_hardening.py
 tests/test_dynastyprocess_identity_source.py
@@ -152,7 +156,7 @@ platform linux -- Python 3.14.4, pytest-9.1.1, pluggy-1.6.0
 rootdir: /home/deeoriginalone/fantasy-intelligence
 configfile: pytest.ini
 testpaths: tests
-collected 114 items / 120 errors
+collected 114 items / 123 errors
 
 <Dir fantasy-intelligence>
   <Dir tests>
@@ -342,6 +346,17 @@ Traceback:
 tests/test_batch_e_ratings.py:5: in <module>
     from batch_e_ratings import (
 E   ModuleNotFoundError: No module named 'batch_e_ratings'
+__________ ERROR collecting tests/test_defense_decision_comparison.py __________
+ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_defense_decision_comparison.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/lib/python3.14/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_defense_decision_comparison.py:13: in <module>
+    from services.team_defense_evidence import POINTS_ALLOWED_MISSING  # noqa: E402
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   ModuleNotFoundError: No module named 'services'
 ______________ ERROR collecting tests/test_draft_day_readiness.py ______________
 ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_draft_day_readiness.py'.
 Hint: make sure your test modules/packages have valid Python names.
@@ -429,7 +444,7 @@ Traceback:
 /usr/lib/python3.14/importlib/__init__.py:88: in import_module
     return _bootstrap._gcd_import(name[level:], package, level)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-tests/test_dynastyprocess_identity_source.py:4: in <module>
+tests/test_dynastyprocess_identity_source.py:8: in <module>
     from services.dynastyprocess_identity_source import (
 E   ModuleNotFoundError: No module named 'services'
 ____________ ERROR collecting tests/test_dynastyprocess_rankings.py ____________
@@ -1002,6 +1017,17 @@ Traceback:
 tests/test_player_role_evidence.py:1: in <module>
     from services.player_role_evidence import (
 E   ModuleNotFoundError: No module named 'services'
+_________ ERROR collecting tests/test_position_decision_comparison.py __________
+ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_position_decision_comparison.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/lib/python3.14/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_position_decision_comparison.py:15: in <module>
+    from services import position_decision_comparison as rule  # noqa: E402
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   ModuleNotFoundError: No module named 'services'
 ____________ ERROR collecting tests/test_pre_decision_snapshots.py _____________
 ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_pre_decision_snapshots.py'.
 Hint: make sure your test modules/packages have valid Python names.
@@ -1392,6 +1418,16 @@ Traceback:
 tests/test_waiver_availability.py:6: in <module>
     from services.ux_evidence import derived_waiver_availability, evaluate_waiver_availability, resolve_waiver_candidate_identity, waiver_evidence_contract, waiver_ownership_freshness, waiver_roster_coverage
 E   ModuleNotFoundError: No module named 'services'
+__________ ERROR collecting tests/test_waiver_candidate_comparison.py __________
+ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_waiver_candidate_comparison.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/lib/python3.14/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_waiver_candidate_comparison.py:4: in <module>
+    from services.team_codes import CANONICAL_TEAMS
+E   ModuleNotFoundError: No module named 'services'
 ___________ ERROR collecting tests/test_waiver_candidate_universe.py ___________
 ImportError while importing test module '/home/deeoriginalone/fantasy-intelligence/tests/test_waiver_candidate_universe.py'.
 Hint: make sure your test modules/packages have valid Python names.
@@ -1419,7 +1455,7 @@ Traceback:
 /usr/lib/python3.14/importlib/__init__.py:88: in import_module
     return _bootstrap._gcd_import(name[level:], package, level)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-tests/test_waiver_playoff_push.py:10: in <module>
+tests/test_waiver_playoff_push.py:11: in <module>
     from services.team_codes import CANONICAL_TEAMS
 E   ModuleNotFoundError: No module named 'services'
 _____________ ERROR collecting tests/test_waiver_role_evidence.py ______________
@@ -1498,6 +1534,7 @@ ERROR tests/test_authoritative_week.py
 ERROR tests/test_batch_b_outcome_intelligence.py
 ERROR tests/test_batch_d_intelligence_operations.py
 ERROR tests/test_batch_e_ratings.py
+ERROR tests/test_defense_decision_comparison.py
 ERROR tests/test_draft_day_readiness.py
 ERROR tests/test_draft_environment_rotation.py
 ERROR tests/test_draft_event_pipeline.py
@@ -1564,6 +1601,7 @@ ERROR tests/test_player_opportunity_calculation.py
 ERROR tests/test_player_opportunity_ingestion.py
 ERROR tests/test_player_opportunity_reader.py
 ERROR tests/test_player_role_evidence.py
+ERROR tests/test_position_decision_comparison.py
 ERROR tests/test_pre_decision_snapshots.py
 ERROR tests/test_preliminary_matchup_context.py
 ERROR tests/test_readiness.py
@@ -1603,6 +1641,7 @@ ERROR tests/test_ux_1_7_completion.py
 ERROR tests/test_ux_evidence.py
 ERROR tests/test_verify_f3_b31_postgres_parity.py
 ERROR tests/test_waiver_availability.py
+ERROR tests/test_waiver_candidate_comparison.py
 ERROR tests/test_waiver_candidate_universe.py
 ERROR tests/test_waiver_market_evidence.py
 ERROR tests/test_waiver_playoff_push.py
@@ -1613,5 +1652,5 @@ ERROR tests/test_weekly_evidence_trust_contract.py
 ERROR tests/test_weekly_lineup_intelligence.py
 ERROR tests/test_yahoo_oauth.py
 ERROR tests/test_yahoo_pickem.py
-!!!!!!!!!!!!!!!!!! Interrupted: 120 errors during collection !!!!!!!!!!!!!!!!!!!
-=================== 114 tests collected, 120 errors in 3.94s ===================
+!!!!!!!!!!!!!!!!!! Interrupted: 123 errors during collection !!!!!!!!!!!!!!!!!!!
+=================== 114 tests collected, 123 errors in 2.22s ===================

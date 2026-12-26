@@ -38,15 +38,24 @@ def update_file(path: Path, head: str, branch: str):
         r"(?im)^(\s*[-*]?\s*HEAD:\s*)([0-9a-f]{7,40})(\s*)$"
     )
 
-    new_text, count = pattern.subn(
-        rf"\g<1>{head}\g<3>",
+    closeout = re.search(
+        r"(?im)^## Current closeout\b.*$",
         text,
-        count=1,
     )
+    if closeout is None:
+        print(f"[WARN] Current closeout section not found: {path}")
+        return False
 
-    if count == 0:
+    match = pattern.search(text, closeout.end())
+    if match is None:
         print(f"[WARN] HEAD line not found: {path}")
         return False
+
+    new_text = (
+        text[:match.start(2)]
+        + head
+        + text[match.end(2):]
+    )
 
     if new_text != text:
         path.write_text(new_text, encoding="utf-8")
