@@ -59,7 +59,12 @@
       {% if center.deadline.pattern %}<p class="muted">{{ center.deadline.pattern }}</p>{% endif %}</div>
   </div>
   <div class="push-card push-top" id="push-top-priority"><h3><span class="num">3</span>TOP PRIORITY</h3>
-    <p>{{ tag(center.top.action) }} {{ center.top.text }}</p></div>
+    <p>{{ tag(center.top.action) }} {{ center.top.text }}</p>{% for item in center.secondary|default([]) %}<p class="push-secondary">{{ tag(item.action) }} {{ item.text }}</p>{% endfor %}</div>
+  {% set cv = push.championship_view %}{% if cv %}<article class="push-card push-wide" id="playoff-push-championship-view" data-contract="{{ cv.contract_id }}" aria-labelledby="playoff-push-championship-view-title">
+    <h3 id="playoff-push-championship-view-title">{{ cv.title }} <small>· Week {{ cv.week }}</small></h3>
+    <table class="championship-view"><thead><tr><th scope="col">Position</th><th scope="col">Best supported upgrade</th><th scope="col">Backup option</th><th scope="col">Protect</th><th scope="col">Monitor</th></tr></thead>
+      <tbody>{% for row in cv.rows %}<tr data-position="{{ row.position }}"{% if row.facts_only %} data-facts-only="true"{% endif %}><th scope="row">{{ row.position }}</th><td data-label="Best supported upgrade">{{ row.best }}</td><td data-label="Backup option">{{ row.backup }}</td><td data-label="Protect">{% if row.protect_items %}{% for line in row.protect_items %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% else %}{{ row.protect }}{% endif %}</td><td data-label="Monitor">{% if row.monitor_items %}{% for line in row.monitor_items %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% else %}{{ row.monitor }}{% endif %}</td></tr>{% endfor %}</tbody></table>
+    <p class="muted">{{ cv.note }}</p></article>{% endif %}
   <article class="push-card push-wide" id="playoff-push-rb" aria-labelledby="playoff-push-rb-title"><h3 id="playoff-push-rb-title"><span class="num">4</span>RUNNING BACK OPTIONS</h3>
       <p>{{ tag(rb.need.action) }} <span class="push-label">{{ rb.need.label }}</span> — {{ rb.need.text }}</p>
       {% for call in (rb.week, rb.insurance_call, rb.rest_of_season) %}<p>{{ tag(call.action) }} <span class="push-label">{{ call.label }}:</span> {{ call.text }}</p>{% endfor %}
@@ -157,7 +162,7 @@
       {% if center.safe_drop.protect %}<details><summary>Players to protect ({{ center.safe_drop.protect|length }})</summary><ul>{% for item in center.safe_drop.protect %}<li>{{ item.player }} ({{ item.position }}): {{ item.reason }}</li>{% endfor %}</ul></details>{% endif %}</div>
     <div class="push-card" id="playoff-push-faab"><h3><span class="num">7</span>FAAB CONTEXT</h3>
       <p>{% if center.faab.state == 'AVAILABLE' and center.faab.remaining is not none %}<strong>${{ center.faab.remaining }}{% if center.faab.budget is not none %} of ${{ center.faab.budget }}{% endif %} remaining</strong>{% else %}Budget unavailable{% endif %}{% if center.faab.league_median_remaining is not none %} · league median remaining ${{ center.faab.league_median_remaining }}{% endif %} · {{ center.faab.value_bid|capitalize }}.</p>
-      {% for line in center.faab.lines %}<p class="muted">{{ line }}</p>{% endfor %}<p class="muted">{{ center.faab.text }} Full history is in the League FAAB Market section (collapsed) further down.</p></div>
+      {% for line in center.faab.lines %}<p class="muted">{{ line }}</p>{% endfor %}<p class="muted">{{ center.faab.text }} Full history is in the League FAAB Market section (collapsed) further down.</p>{% if center.faab.bracket %}<p id="playoff-push-bracket-faab">{{ center.faab.bracket.text }}</p>{% elif center.faab.bracket_disclosure %}<p class="muted" id="playoff-push-bracket-faab-disclosure">{{ center.faab.bracket_disclosure }}</p>{% endif %}</div>
   </div>
   <div class="push-row">
     <div class="push-card" id="push-when-rankings"><h3><span class="num">8</span>WHAT CHANGES WHEN RANKINGS ARRIVE?</h3><ul>{% for item in center.changes %}<li>{{ item }}</li>{% endfor %}</ul></div>
@@ -167,7 +172,7 @@
     {% if push.race %}<p><strong>Bye race</strong> ({{ push.race_rule }}):</p><ol id="playoff-push-race">{% for row in push.race %}<li{% if row.you %} class="you"{% endif %}>{{ row.team }}{% if row.you %} (you){% endif %} · {{ row.record }} · {{ '{:,.2f}'.format(row.points_for) }} points for</li>{% endfor %}</ol>{% endif %}
     <p><strong>Readiness:</strong></p><ul id="playoff-push-readiness">{% for item in push.readiness %}<li><strong>{{ item.label }}:</strong> {{ item.state|replace('_', ' ') }}{% if item.text %} — {{ item.text }}{% endif %}</li>{% endfor %}</ul>
     <p><strong>Current weaknesses:</strong></p><ul>{% for item in push.plan.weaknesses %}<li>{{ item }}</li>{% else %}<li>No verified weakness: every starter is healthy and every position meets its depth target.</li>{% endfor %}</ul>
-    <p><strong>Playoff schedule:</strong> {{ push.plan.playoff_byes }}</p>
+    <p><strong>Playoff schedule:</strong> {{ push.plan.playoff_byes }}</p>{% if push.plan.alternatives_note %}<p class="muted">{{ push.plan.alternatives_note }}</p>{% endif %}
   </details>
 </section>
 {% elif push and push.state == 'BLOCKED' %}

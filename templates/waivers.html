@@ -63,6 +63,17 @@
   {% if verdict.state %}{% set verdict_state = verdict.state %}{% elif waiver_evidence and not waiver_evidence.allowed %}{% set verdict_state = 'BLOCKED' %}{% else %}{% set verdict_state = 'INSUFFICIENT_EVIDENCE' %}{% endif %}
   {% set moves = decision.moves|default([]) %}
   {% set manager_plan = waiver_manager_plan|default({}) %}
+  {% macro plan_action_rows(manager_plan, plan_faab, push_bracket) %}{% set drop_rows = manager_plan.who_to_drop|default({}) %}
+    <dl class="plan-grid plan-actions" id="plan-action-rows">
+      <dt>Backup option</dt><dd id="plan-backup-option" data-state="{{ manager_plan.backup_option.state }}">{{ manager_plan.backup_option.text }}</dd>
+      <dt>Who to drop</dt><dd id="plan-who-to-drop">Now: {{ drop_rows.text }}{% for line in drop_rows.insurance|default([]) %}<br>{{ line }}{% endfor %}</dd>
+      <dt>Who to protect</dt><dd id="plan-protect">{% if manager_plan.protect %}{% for line in manager_plan.protect %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% else %}Nobody is protected by a specific rule this week.{% endif %}</dd>
+      <dt>Who to monitor</dt><dd id="plan-monitor">{% if manager_plan.monitor_rows %}{% for line in manager_plan.monitor_rows %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% else %}Nothing to monitor.{% endif %}</dd>
+      <dt>Save FAAB?</dt><dd id="plan-save-faab">{{ manager_plan.save_faab.answer }} — {{ manager_plan.save_faab.reason }}{% if plan_faab.state == 'AVAILABLE' and plan_faab.remaining is not none %} You have ${{ plan_faab.remaining }}{% if plan_faab.budget is not none %} of ${{ plan_faab.budget }}{% endif %} remaining.{% endif %}{% if (push_bracket.bracket or {}).opponent_text %} {{ push_bracket.bracket.opponent_text }}{% endif %}</dd>
+      <dt>Before kickoff</dt><dd id="plan-before-kickoff">{% for line in manager_plan.before_kickoff %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}</dd>
+      {% if manager_plan.rank_validity %}<dt>Ranks</dt><dd id="plan-rank-validity" data-state="{{ manager_plan.rank_validity.state }}">{{ manager_plan.rank_validity.text }}</dd>{% endif %}
+    </dl>{% endmacro %}
+  {% set push_bracket = ((waiver_playoff_push|default({})).get('action_center') or {}).get('faab') or {} %}
   {% if manager_plan %}{% set best = manager_plan.best_move %}{% set plan_faab = manager_plan.faab|default({}) %}
   <section class="manager-waiver waiver-plan" id="waiver-plan" data-plan-state="{{ manager_plan.state }}" aria-labelledby="waiver-plan-title">
     <p class="eyebrow">Read-only decision support · nothing is submitted</p>
@@ -72,7 +83,12 @@
     <dl class="plan-grid">
       <dt>Best move</dt><dd id="plan-best-move">ADD {{ best.add.player }} ({{ best.add.team|default('team unavailable', true) }} {{ best.add.position }}){% if best.drop %} · DROP {{ best.drop.player }} ({{ best.drop.position }}){% if best.drop.basis == 'cross_position' %} · cross-position release{% elif best.drop.basis == 'low_week_cost' %} · low-cost release (cannot play this week){% endif %}{% else %} · no drop needed (open roster spot){% endif %} · priority #{{ best.priority }}</dd>
       {% if best.urgency %}<dt>Urgency</dt><dd id="plan-urgency">{{ {'REQUIRED': 'Required', 'MATERIAL': 'Recommended'}.get(best.urgency, 'Optional') }}</dd>{% endif %}
-      <dt>Suggested drop</dt><dd id="plan-drop">{% if best.drop %}{{ best.drop.player }} ({{ best.drop.position }}){% if best.drop_safety %} — {{ best.drop_safety }}{% endif %}{% else %}None needed — an active roster spot is open.{% endif %}</dd>
+      {% if manager_plan.save_faab %}
+      </dl>
+    {{ plan_action_rows(manager_plan, plan_faab, push_bracket) }}
+    <details class="plan-why" id="plan-why"><summary>Why this move</summary>
+    <dl class="plan-grid">{% endif %}
+      <dt>Suggested drop detail</dt><dd id="plan-drop">{% if best.drop %}{{ best.drop.player }} ({{ best.drop.position }}){% if best.drop_safety %} — {{ best.drop_safety }}{% endif %}{% else %}None needed — an active roster spot is open.{% endif %}</dd>
       <dt>Why</dt><dd>{{ best.why }}</dd>
       <dt>Expected roster improvement</dt><dd>{{ best.improvement }}</dd>
       <dt>Evidence strength</dt><dd>{{ best.evidence|join(' ') }}</dd>
@@ -81,20 +97,22 @@
           {% if lean.supporting %}<p><strong>Supporting:</strong> {{ lean.supporting|join(' · ') }}</p>{% endif %}{% if lean.against %}<p><strong>Conflicting:</strong> {{ lean.against|join(' · ') }}</p>{% endif %}
           <ul>{% for family in lean.families %}<li><strong>{{ family.name|capitalize }}:</strong> {{ family.reason }}</li>{% endfor %}</ul>
           <p class="muted">{{ lean.rule }} {{ lean.threshold_text }}</p></details></dd>{% endif %}
-      <dt>Backup claim (if #1 fails)</dt><dd id="plan-backups">{% set verified_backups = best.claims|selectattr('state', 'in', ['ADD_DROP', 'ADD'])|list %}{% if verified_backups %}{% for claim in verified_backups %}If the claim for {{ best.add.player if loop.first else verified_backups[loop.index0 - 1].add }} fails: ADD {{ claim.add }} ({{ claim.team|default('team unavailable', true) }} {{ claim.position }}){% if claim.drop %} · DROP {{ claim.drop }} ({{ claim.drop_position }}){% endif %} — verified separately.{% if not loop.last %} {% endif %}{% endfor %} These are alternatives, not cumulative claims.{% else %}No backup claim is verified.{% endif %}{% for claim in best.claims if claim.state not in ('ADD_DROP', 'ADD') %} {{ claim.add }}: not supported — {{ claim.reason }}{% endfor %}</dd>
-    </dl>
+      <dt>If the #1 claim fails</dt><dd id="plan-backups">{% set verified_backups = best.claims|selectattr('state', 'in', ['ADD_DROP', 'ADD'])|list %}{% if verified_backups %}{% for claim in verified_backups %}If the claim for {{ best.add.player if loop.first else verified_backups[loop.index0 - 1].add }} fails: ADD {{ claim.add }} ({{ claim.team|default('team unavailable', true) }} {{ claim.position }}){% if claim.drop %} · DROP {{ claim.drop }} ({{ claim.drop_position }}){% endif %} — verified separately.{% if not loop.last %} {% endif %}{% endfor %} These are alternatives, not cumulative claims.{% else %}No backup claim is verified.{% endif %}{% for claim in best.claims if claim.state not in ('ADD_DROP', 'ADD') %} {{ claim.add }}: not supported — {{ claim.reason }}{% endfor %}</dd>
+    </dl>{% if manager_plan.save_faab %}</details>{% endif %}
     {% for extra in manager_plan.more_moves|default([]) %}<p class="plan-more"><strong>Also (separate move #{{ extra.priority }}):</strong> ADD {{ extra.add.player }}{% if extra.drop %} · DROP {{ extra.drop.player }} ({{ extra.drop.position }}){% endif %} — {{ extra.improvement }}</p>{% endfor %}
     {% elif manager_plan.monitor %}{% set watch = manager_plan.monitor[0] %}
     <p id="plan-best-move"><strong>Best move:</strong> none is supported yet. Watch {{ (watch.add or {}).player|default(watch.position, true) }} ({{ watch.state_label }}): {{ watch.monitor_reason|default(watch.why, true) }}</p>
     {% else %}
     <p id="plan-best-move"><strong>Best move:</strong> {{ manager_plan.detail|default('No supported move.', true) }}{% for reason in manager_plan.reasons|default([]) %} {{ reason }}{% endfor %}</p>
     {% endif %}
+    {% if not best and manager_plan.save_faab %}
+    {{ plan_action_rows(manager_plan, plan_faab, push_bracket) }}{% endif %}
     {# The budget is stated once: the verified balance line (with the league median) or, without a verified balance, that it is unavailable. #}
-    <p id="plan-faab"><strong>FAAB:</strong> {% if not (plan_faab.state == 'AVAILABLE' and plan_faab.remaining is not none) %}Your budget is unavailable{% if plan_faab.league_median_remaining is not none %}; the league median remaining is ${{ plan_faab.league_median_remaining }} ({{ plan_faab.league_teams_verified }} teams verified){% endif %}. {% endif %}{% for line in plan_faab.budget_lines|default([]) %}<span class="plan-budget">{{ line }}</span> {% endfor %}{% if plan_faab.guardrail %}{{ plan_faab.guardrail.label|default('PROVISIONAL SLOT-FILL FAAB') }} ${{ plan_faab.guardrail.recommended }} (${{ plan_faab.guardrail.low }}–${{ plan_faab.guardrail.high }}); not a winning-bid estimate.{% else %}{{ plan_faab.value_bid|capitalize }}.{% endif %}
+    <p id="plan-faab"><strong>FAAB:</strong> {% if not (plan_faab.state == 'AVAILABLE' and plan_faab.remaining is not none) %}Your budget is unavailable{% if plan_faab.league_median_remaining is not none %}; the league median remaining is ${{ plan_faab.league_median_remaining }} ({{ plan_faab.league_teams_verified }} teams verified){% endif %}. {% endif %}{% for line in plan_faab.budget_lines|default([]) %}<span class="plan-budget">{{ line }}</span> {% endfor %}{% if plan_faab.guardrail %}{{ plan_faab.guardrail.label|default('PROVISIONAL SLOT-FILL FAAB') }} ${{ plan_faab.guardrail.recommended }} (${{ plan_faab.guardrail.low }}–${{ plan_faab.guardrail.high }}); not a winning-bid estimate.{% else %}{{ plan_faab.value_bid|capitalize }}.{% endif %}{% if decision.final_week is not none and decision.final_week == decision.week %} This is the league's final fantasy week: unspent FAAB has no later use this season.{% endif %}
       {% if plan_faab.market_state in ('AVAILABLE', 'PARTIAL') %}<br><span class="muted">League history only ({{ plan_faab.scope }}): {% if plan_faab.player_history %}{{ plan_faab.player_history }} {% endif %}{% if plan_faab.position_history %}{{ plan_faab.position_history }} Contested {{ plan_faab.position }} bids: {{ plan_faab.contested_bids }}; uncontested: {{ plan_faab.uncontested_bids }}.{% endif %} Historical league evidence only; not a recommended bid.</span>{% elif plan_faab.market_label %}<br><span class="muted">League market history: {{ plan_faab.market_label }}.</span>{% endif %}</p>
-    {% if manager_plan.drop_candidates %}<p><strong>Players to consider dropping</strong> (most expendable first, by evidence, not a score; each is an alternative):</p>
+    {% if manager_plan.drop_candidates %}<p><strong>If you need a roster spot (not a recommendation to drop)</strong> (most expendable first, by evidence, not a score; each is an alternative):</p>
     <ol id="plan-drop-candidates">{% for entry in manager_plan.drop_candidates %}<li><strong>{{ entry.player }}</strong> ({{ entry.position }}) — {{ entry.label }}{% if entry.ros_ecr is not none %} · {{ entry.position }} ROS ECR {{ '%.1f'|format(entry.ros_ecr) }}{% if entry.ros_range %} (experts {{ entry.ros_range }}){% endif %}{% endif %} · {{ entry.count }} {{ entry.position }} vs target {{ entry.depth_target }} · {{ entry.replacement_label }}{% if entry.comparable_count is not none %} ({{ entry.comparable_count }} comparable on waivers){% endif %}</li>{% endfor %}</ol>
-    {% else %}<p><strong>Players to consider dropping:</strong> none — no bench player is verified as releasable.</p>{% endif %}
+    {% else %}<p><strong>If you need a roster spot (not a recommendation to drop):</strong> none — no bench player is verified as releasable.</p>{% endif %}
     <ul class="plan-positions" id="plan-positions">{% for row in manager_plan.positions|default([]) %}<li data-position="{{ row.position }}"><strong>{{ row.position }}: {{ row.label }}</strong> — {{ row.detail }}</li>{% endfor %}</ul>
     <p class="muted">Every line above restates the Priority Moves decision and the league market evidence below; supporting evidence follows. No waiver claim, drop, or FAAB bid is submitted.</p>
   </section>
@@ -105,7 +123,7 @@
       <span class="verdict-state">{{ verdict_state|replace('_', ' ') }}</span>
       <span>{{ verdict.detail|default('Current ownership or player eligibility could not be verified.' if verdict_state == 'BLOCKED' else 'The roster comparison is unavailable, so no move or pass can be supported.') }}</span>
       {% for reason in verdict.reasons|default([]) %}<span>{{ reason }}</span>{% endfor %}
-      {% if verdict_state == 'PASS' and verdict.save_faab %}<strong>Save FAAB.</strong>{% endif %}
+      {% if verdict_state == 'PASS' and verdict.save_faab %}<strong>Save FAAB.</strong>{% elif verdict.final_week_text %}<strong id="waiver-final-week-text">{{ verdict.final_week_text }}.</strong>{% endif %}
     </div>
     <div><small>Priority moves</small><strong>{{ moves|length }}</strong><span>{% if moves %}{{ (verdict.counts|default({})).executable|default(0) }} ready to submit · {{ (verdict.counts|default({})).monitor|default(0) }} to monitor{% elif decision.hold_positions %}HOLD: {{ decision.hold_positions|join(' · ') }}{% else %}No supported move{% endif %}</span></div>
     <div><small>FAAB remaining</small><strong>{% if balance.state == 'AVAILABLE' %}${{ balance.remaining }}{% else %}Unavailable{% endif %}</strong><span>{% if balance.state == 'AVAILABLE' %}${{ balance.spent }} spent of ${{ balance.budget }} budget{% else %}{{ balance.reason|default('Owner budget is not verified.') }}{% endif %}</span><span id="waiver-faab-disclosure">Advanced FAAB valuation is not yet supported.</span></div>
@@ -118,7 +136,7 @@
     {% for move in moves[:3] %}
     {% set add = move.add or {} %}{% set backups = move.fallbacks|default([]) %}{% set move_faab = move.faab|default({}) %}{% set move_evidence = move.evidence or {} %}
     <article class="waiver-move" id="waiver-move-{{ move.priority }}" data-decision="{{ move.decision }}" data-urgency="{{ move.urgency }}">
-      <h3>{{ move.priority }}. {{ move.state_label|default(move.decision_label, true) }} · {{ move.position }} · {{ move.kind_label }} · {% if move.urgency == 'REQUIRED' %}REQUIRED{% elif move.urgency == 'MATERIAL' %}{% if move.decision == 'MONITOR' %}CLEAR EDGE THIS WEEK{% else %}RECOMMENDED{% endif %}{% elif (move.materiality or {}).state == 'SPLIT' %}{% if move.kind == 'DEPTH_UPGRADE' %}CLOSE ROS CALL{% else %}CLOSE CALL THIS WEEK{% endif %}{% else %}OPTIONAL{% endif %}</h3>
+      <h3>{{ move.priority }}. {{ move.state_label|default(move.decision_label, true) }} · {{ move.position }} · {{ move.kind_label }} · {% if move.urgency == 'REQUIRED' %}REQUIRED{% elif move.urgency == 'MATERIAL' %}{% if move.decision == 'MONITOR' %}CLEAR EDGE THIS WEEK{% else %}RECOMMENDED{% endif %}{% elif (move.materiality or {}).state == 'SPLIT' %}{% if move.kind == 'DEPTH_UPGRADE' %}CLOSE ROS CALL{% else %}CLOSE CALL THIS WEEK{% endif %}{% else %}OPTIONAL{% endif %}{% if move.confidence == 'PRELIMINARY' %} · <span class="badge-preliminary">PRELIMINARY</span>{% endif %}</h3>
       {% if move.add %}<p><strong>{% if move.decision == 'MONITOR' %}CANDIDATE{% else %}ADD{% endif %}:</strong> {{ add.player }} ({{ add.team|default('team unavailable', true) }} {{ add.position }}){% if add.opponent %} · {% if add.venue == 'HOME' %}vs{% else %}at{% endif %} {{ add.opponent }}{% if add.kickoff_display %} · {{ add.kickoff_display }}{% endif %}{% endif %}{% if add.health_state == 'QUESTIONABLE' %} · Questionable{% endif %}</p>{% endif %}
       {% if move.drop %}<p><strong>DROP:</strong> {{ move.drop.player }} ({{ move.drop.position }}){% if not move.drop_safety %} — {{ move.drop.reason }}{% endif %}</p>{% elif move.decision == 'ADD' %}<p><strong>DROP:</strong> Not needed — an active roster spot is open.</p>{% endif %}
       {% if (move.drop or {}).basis == 'low_week_cost' %}<p class="move-low-cost"><strong>LOW-COST RELEASE:</strong> {{ move.drop.reason }}</p>{% endif %}
@@ -131,12 +149,14 @@
       {% if move.passed_over %}<p class="move-passed-over"><strong>ALSO CONSIDERED:</strong> {{ move.passed_over.player }} ranks higher {{ 'for the rest of the season' if move.kind == 'DEPTH_UPGRADE' else 'this week' }} ({{ move.passed_over.rank_text }}), but {{ move.passed_over.summary }}</p>{% endif %}
       {% if move.current_week %}<p class="move-horizon"><strong>CURRENT WEEK:</strong> {{ move.current_week.text }}</p>{% endif %}
       {% set move_ros = move.rest_of_season or {} %}
-      {% if move_ros %}<p class="move-horizon"><strong>REST OF SEASON:</strong> {% if move_ros.freshness_state == 'FRESH' and move_ros.state not in ('STALE', 'SOURCE_UNAVAILABLE', 'SCORING_UNSUPPORTED', 'BLOCKED') %}{{ move_ros.text }} · consensus published {{ move_ros.source_date }} (fresh){% else %}{{ 'STALE' if move_ros.state == 'STALE' else 'UNAVAILABLE' }} — {{ move_ros.text }}{% endif %}</p>{% endif %}
+      {% if move_ros.final_week %}<p class="move-horizon"><strong>REST OF SEASON:</strong> Final fantasy week — no later weeks to protect.</p>
+      {% elif move_ros %}<p class="move-horizon"><strong>REST OF SEASON:</strong> {% if move_ros.freshness_state == 'FRESH' and move_ros.state not in ('STALE', 'SOURCE_UNAVAILABLE', 'SCORING_UNSUPPORTED', 'BLOCKED') %}{{ move_ros.text }} · consensus published {{ move_ros.source_date }} (fresh){% else %}{{ 'STALE' if move_ros.state == 'STALE' else 'UNAVAILABLE' }} — {{ move_ros.text }}{% endif %}</p>{% endif %}
       {% set move_materiality = move.ros_materiality or {} %}{% set move_replacement = move.replacement_context or {} %}
-      {% if move_ros %}{% if move_materiality %}<p class="move-materiality"><strong>ROS MATERIALITY:</strong> {{ move_materiality.label }} — {{ move_materiality.summary|default(move_materiality.reason, true) }}</p>
+      {% if move_ros and not move_ros.final_week %}{% if move_materiality %}<p class="move-materiality"><strong>ROS MATERIALITY:</strong> {{ move_materiality.label }} — {{ move_materiality.summary|default(move_materiality.reason, true) }}</p>
       {% elif move_ros.freshness_state != 'FRESH' or move_ros.state in ('STALE', 'SOURCE_UNAVAILABLE', 'SCORING_UNSUPPORTED', 'BLOCKED') %}<p class="move-materiality"><strong>ROS MATERIALITY:</strong> UNAVAILABLE — rest-of-season evidence is not usable, so no rest-of-season edge is claimed.</p>
       {% else %}<p class="move-materiality"><strong>ROS MATERIALITY:</strong> NOT APPLICABLE — no rostered player is replaced or released.</p>{% endif %}
       <p class="move-replacement"><strong>REPLACEMENT CONTEXT:</strong> {% if move_replacement %}{{ move_replacement.label }} — {{ move_replacement.reason }}{% else %}UNVERIFIED — rest-of-season evidence is unavailable or no rostered player is involved, so replaceability is not judged.{% endif %}</p>{% endif %}
+      {% if move.drop and move.drop.lineup_change %}<p class="move-lineup-change"><strong>LINEUP AFTER THE MOVE:</strong> {{ move.drop.lineup_change }}</p>{% endif %}
       {% if move.drop_safety %}<p class="move-drop-safety"><strong>DROP SAFETY:</strong> {{ move.drop_safety.state|replace('_', ' ') }} — {{ move.drop_safety.reason }}</p>{% endif %}
       {% set move_role = move.role|default(none) %}{% if move_role %}<p class="move-role"><strong>ROLE / OPPORTUNITY:</strong> {{ move_role.text.role }}</p>
       {% if move_role.state != 'NOT_APPLICABLE' %}<p class="move-persistence"><strong>OBSERVED PERSISTENCE:</strong> {{ move_role.text.persistence }}</p>
@@ -154,9 +174,28 @@
     <p>{% if verdict_state == 'PASS' %}No waiver move is recommended this week.{% elif verdict_state == 'BLOCKED' %}Moves are withheld because a hard safety check failed.{% else %}No supported move could be established; see the positions that could not be compared.{% endif %}</p>
     {% endfor %}
   </section>
+  {% set insurance_block = decision.insurance if decision.insurance is mapping else {} %}{% set insurance_items = (insurance_block.get('items') or [])|selectattr('state', 'in', ['AVAILABLE_WITH_RELEASE', 'AVAILABLE_OPEN_SPOT', 'CANDIDATE_NO_RELEASE', 'NEXT_WEEK_INFO'])|list %}
+  {% if insurance_items %}<section class="manager-waiver" id="waiver-insurance" data-contract="{{ insurance_block.contract_id }}" aria-labelledby="waiver-insurance-title">
+    <p class="eyebrow">Optional · PRELIMINARY · not a Priority Move · nothing is submitted</p>
+    <h2 id="waiver-insurance-title">DEPTH INSURANCE</h2>
+    {% for item in insurance_items %}<article class="waiver-insurance" data-position="{{ item.position }}" data-state="{{ item.state }}">
+      <h3>{{ item.position }} · {{ item.label }} · {% if item.state == 'NEXT_WEEK_INFO' %}INFORMATIONAL{% else %}OPTIONAL · PRELIMINARY{% endif %}</h3>
+      <p><strong>STARTER:</strong> {{ item.starter.player }}{% if item.starter.health_state and item.starter.health_state != 'HEALTHY' %} ({{ item.starter.health_state|title }}){% endif %} · kickoff {{ item.starter.kickoff_display|default('NOT VERIFIED — CHECK SLEEPER', true) }} · {{ item.count }} {{ item.position }} rostered (required {{ item.required_starters }}, depth target {{ item.depth_target }})</p>
+      <p class="insurance-trigger"><strong>TRIGGER:</strong> {{ item.trigger }}</p>
+      {% if item.health_as_of_text %}<p class="muted insurance-health-as-of">{{ item.health_as_of_text }}</p>{% endif %}
+      <p><strong>CANDIDATES</strong> (this-week consensus order; a later kickoff is preferred when expert ranges overlap):</p>
+      <ol class="insurance-candidates">{% for cand in item.candidates %}<li>{{ cand.player }} ({{ cand.team|default('team unavailable', true) }} {{ cand.position }}){% if cand.week_ecr is not none %} · {{ cand.position }} ECR {{ '%.1f'|format(cand.week_ecr) }}{% else %} · unranked this week{% endif %} · {{ cand.kickoff_text }}</li>{% endfor %}</ol>
+      {% if item.state == 'AVAILABLE_OPEN_SPOT' %}<p><strong>RELEASE:</strong> None needed — an active roster spot is open.</p>
+      {% elif item.options %}<p><strong>RELEASE OPTIONS</strong> ({{ item.options_label }}; engine drop order):</p>
+      <ol class="insurance-options">{% for option in item.options %}<li data-safety="{{ option.safety.state }}">{{ option.player }} ({{ option.position }}) — {{ option.consequence }}</li>{% endfor %}</ol>{% endif %}
+      {% if item.state == 'CANDIDATE_NO_RELEASE' %}<p class="warning"><strong>No verified release available.</strong> {{ item.reason }}</p>{% endif %}
+      {% for disclosure in item.disclosures %}<p class="muted">{{ disclosure }}</p>{% endfor %}
+    </article>{% endfor %}
+    <p class="muted">{{ insurance_block.rule }}</p>
+  </section>{% endif %}
   <section class="manager-waiver" id="waiver-hold-positions" aria-labelledby="waiver-hold-positions-title">
     <h2 id="waiver-hold-positions-title">HOLD / PASS</h2>
-    {% if verdict_state == 'PASS' %}<div class="pass-decision" id="waiver-pass-decision"><strong>NO WAIVER MOVE RECOMMENDED</strong><p>{{ verdict.detail|default('Your supported current roster options rank ahead of the available alternatives at the positions that could be compared.', true) }}</p>{% if verdict.save_faab %}<p><strong>Save FAAB.</strong></p>{% endif %}</div>{% endif %}
+    {% if verdict_state == 'PASS' %}<div class="pass-decision" id="waiver-pass-decision"><strong>NO WAIVER MOVE RECOMMENDED</strong><p>{{ verdict.detail|default('Your supported current roster options rank ahead of the available alternatives at the positions that could be compared.', true) }}</p>{% if verdict.save_faab %}<p><strong>Save FAAB.</strong></p>{% elif verdict.final_week_text %}<p><strong>{{ verdict.final_week_text }}.</strong></p>{% endif %}</div>{% endif %}
     {% set holds = decision.hold_positions|default([]) %}
     {% if holds %}<p><strong>HOLD:</strong> {{ holds|join(' · ') }}</p><ul class="manager-alternatives">{% for position in holds %}{% set summary = (decision.positions|default({})).get(position, {}) %}<li><strong>{{ position }}:</strong> {{ summary.reason }}{% if summary.rank_disclosure %} {{ summary.rank_disclosure }}{% endif %}</li>{% endfor %}</ul>{% endif %}
     {% for position in decision.insufficient_positions|default([]) %}{% set summary = (decision.positions|default({})).get(position, {}) %}<p><strong>INSUFFICIENT EVIDENCE · {{ position }}:</strong> {{ summary.reason }}</p>{% endfor %}

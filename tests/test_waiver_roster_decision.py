@@ -1479,3 +1479,565 @@ def test_move_checker_restates_the_move_for_a_kept_starter_and_scopes_the_produc
     assert "Priority Move #1: ADD PIT → DROP this player" in released and not denial.search(released)
     why = released[released.index("Why:"):released.index("Concern:")]
     assert why.startswith("Why: Priority Move #1")
+
+
+# --- waiver.final_week_drop.v1 (DESIGN F1–F10) -------------------------------------------------------------------------------------------
+
+FINAL_ROSTER = (("qb1", "QB", "KC", 0), ("wr1", "WR", "BUF", 1), ("wr2", "WR", "CIN", 2))
+
+
+def final_league(final_week=WEEK, *, week=None, rest=None, roster=None, health=None, **overrides):
+    """Slots QB/WR/WR; starter wr2 week 30 (25–40), ROS 15; bench wr3 week 60 (55–65), ROS 35; wr-free week 20 (10–28), ROS 40."""
+    health = health or {}
+    roster = roster or ([player(pid, pos, team, index=index, health=health.get(pid, "HEALTHY")) for pid, pos, team, index in FINAL_ROSTER]
+                        + [player("wr3", "WR", "LAR", starter=False, health=health.get("wr3", "HEALTHY"))])
+    this_week = {"qb1": rank("QB", 5), "wr1": rank("WR", 5), "wr2": rank("WR", 30, expert_best_rank=25, expert_worst_rank=40),
+                 "wr3": rank("WR", 60, expert_best_rank=55, expert_worst_rank=65), "wr-free": rank("WR", 20, expert_best_rank=10, expert_worst_rank=28)}
+    this_week = {key: value for key, value in {**this_week, **(week or {})}.items() if value is not None}
+    rest_of_season = {"qb1": ros("QB", 5), "wr1": ros("WR", 5), "wr2": ros("WR", 15), "wr3": ros("WR", 35), "wr-free": ros("WR", 40), **(rest or {})}
+    return decide(roster, [candidate("wr-free", "WR", "DEN")], this_week=this_week, rest_of_season=rest_of_season, slots=("QB", "WR", "WR"),
+                  final_week=final_week, **overrides)
+
+
+def drop_summary(result):
+    return [(move["decision"], (move.get("drop") or {}).get("player_id"), (move.get("drop") or {}).get("basis"), move.get("confidence"), move.get("drop_blocker"))
+            for move in result["moves"]]
+
+
+def test_f1_final_week_releases_the_worst_this_week_bench_player_as_preliminary_when_ranges_overlap():
+    result = final_league()
+    [move] = result["moves"]
+    assert (move["decision"], move["kind"], move["state_label"], move["value_combination"]) == (
+        "ADD_DROP", "CURRENT_WEEK_UPGRADE", "ADD + DROP — CHAMPIONSHIP WEEK", "FINAL_WEEK")
+    assert (move["drop"]["player_id"], move["drop"]["basis"], move["drop"]["role"], move["drop"]["rule_id"]) == ("wr3", "final_week", "BENCH", "waiver.final_week_drop.v1")
+    assert move["confidence"] == "PRELIMINARY" and any(text.startswith("PRELIMINARY: expert ranges overlap") for text in move["disclosures"])
+    assert any("waiver.final_week_drop.v1" in text for text in move["disclosures"])
+    # ROS is not consulted: wr3 (ROS 35) is ahead of wr-free (ROS 40) for the rest of the season and is still released.
+    assert "no later fantasy week exists" in move["impact"]
+    assert result["verdict"]["save_faab"] is False and result["verdict"]["final_week_text"] is None
+
+
+def test_f2_non_overlapping_final_week_ranges_are_established_and_material():
+    result = final_league(week={"wr-free": rank("WR", 5, expert_best_rank=4, expert_worst_rank=6)})
+    [move] = result["moves"]
+    assert (move["decision"], move["drop"]["player_id"], move["confidence"], move["urgency"]) == ("ADD_DROP", "wr3", "ESTABLISHED", "MATERIAL")
+    assert result["verdict"]["state"] == "ACT"
+
+
+def test_f3_bench_player_without_a_this_week_rank_is_never_treated_as_worse():
+    # Negative: ROS-only evidence for wr3 never releases him in the final week; the replaced starter (ranked) is the next eligible player.
+    result = final_league(week={"wr3": None})
+    [move] = result["moves"]
+    assert move["drop"]["player_id"] != "wr3"
+    assert (move["drop"]["player_id"], move["drop"]["role"], move["confidence"]) == ("wr2", "REPLACED_STARTER", "PRELIMINARY")
+
+
+def test_f4_final_week_with_only_rest_of_season_evidence_releases_nobody_and_never_says_save_faab():
+    roster = [player(pid, pos, team, index=index) for pid, pos, team, index in FINAL_ROSTER] + [player("wr3", "WR", "LAR", starter=False)]
+    rest = {"qb1": ros("QB", 5), "wr1": ros("WR", 5), "wr2": ros("WR", 15), "wr3": ros("WR", 35), "wr-free": ros("WR", 4)}
+    final = decide(roster, [candidate("wr-free", "WR", "DEN")], rest_of_season=rest, slots=("QB", "WR", "WR"), final_week=WEEK)
+    assert final["moves"] == [] and final["verdict"]["save_faab"] is False
+    # R1 (Guardian G3): without this-week ranks the verdict is INSUFFICIENT_EVIDENCE, so the line says the evidence is incomplete.
+    assert final["verdict"]["state"] == "INSUFFICIENT_EVIDENCE"
+    assert final["verdict"]["final_week_text"] == ("No supported add yet — this week's evidence is incomplete, so check again before kickoff; this is the last "
+                                                   "fantasy week, so unspent FAAB has no later use in this season")
+    # The same evidence in a non-final week keeps the existing ROS depth move (suppressed only in the final week).
+    semifinal = decide(roster, [candidate("wr-free", "WR", "DEN")], rest_of_season=rest, slots=("QB", "WR", "WR"), final_week=WEEK + 1)
+    assert [(move["kind"], move["drop"]["player_id"]) for move in semifinal["moves"]] == [("DEPTH_UPGRADE", "wr3")]
+    assert semifinal["verdict"]["final_week_text"] is None
+
+
+@pytest.mark.parametrize("week", [{"wr-free": rank("WR", 20, expert_best_rank=None, expert_worst_rank=None)},
+                                  {"wr3": rank("WR", 60, expert_best_rank=None, expert_worst_rank=None),
+                                   "wr2": rank("WR", 30, expert_best_rank=None, expert_worst_rank=None)}])
+def test_f5_missing_expert_ranges_release_nobody(week):
+    [move] = final_league(week=week)["moves"]
+    assert (move["decision"], move["drop"], move["drop_blocker"]) == ("MONITOR", None, "FINAL_WEEK_SEPARATION_UNVERIFIED")
+
+
+def test_f6_locked_bench_player_is_never_released_and_a_locked_candidate_is_never_added():
+    [move] = final_league(locked_games=(("LAR", "SEA"),))["moves"]
+    assert move["drop"]["player_id"] == "wr2"  # wr3's game has kicked off, so only the replaced starter is eligible
+    locked_candidate = final_league(locked_games=(("DEN", "SEA"),))
+    assert locked_candidate["moves"] == []
+
+
+def test_f7_protected_health_risk_backup_is_never_released():
+    result = final_league(health={"wr1": "QUESTIONABLE"})
+    assert any(entry["player_id"] == "wr3" for entry in result["protect"])
+    [move] = result["moves"]
+    assert move["drop"]["player_id"] == "wr2" and not released(result, "wr3")
+
+
+def test_f8_final_week_release_that_breaks_lineup_coverage_is_blocked(monkeypatch):
+    import services.waiver_roster_decision as engine
+    monkeypatch.setattr(engine, "_post_move_safety", lambda add, member, context: {"state": "UNSAFE", "reason": "The QB slot could not be filled."})
+    [move] = final_league()["moves"]
+    assert (move["decision"], move["drop"]) == ("MONITOR", None)
+    assert move["drop_blocker"] == "LINEUP_COVERAGE"
+
+
+@pytest.mark.parametrize("final_week", [WEEK + 1, None])
+def test_f9_f10_non_final_weeks_are_unchanged(final_week):
+    result = final_league(final_week)
+    [move] = result["moves"]
+    assert (move["decision"], move["drop"], move["drop_blocker"], move["value_combination"], move["state_label"]) == (
+        "MONITOR", None, "ROSTER_ROS_STRONGER", "B_SHORT_TERM", "MONITOR — NO SAFE DROP VERIFIED")
+    assert "confidence" not in move and result["verdict"]["final_week_text"] is None
+    other = final_league(None if final_week else WEEK + 1)
+    assert (other["moves"], other["verdict"]) == (result["moves"], result["verdict"])
+
+
+def test_final_week_releases_an_out_bench_player_before_a_playable_one():
+    # An Out bench player gives up nothing in the final week, so the existing low-cost release runs before the week-rank release.
+    roster = ([player(pid, pos, team, index=index) for pid, pos, team, index in FINAL_ROSTER]
+              + [player("wr3", "WR", "LAR", starter=False), player("wr4", "WR", "MIA", starter=False, health="OUT")])
+    result = final_league(roster=roster, rest={"wr4": ros("WR", 20)})
+    [move] = result["moves"]
+    assert move["drop"]["player_id"] == "wr4" and move["drop"]["basis"] == "low_week_cost"
+
+
+def test_final_week_cross_position_release_stays_rest_of_season_gated():
+    result = surplus_league(final_week=WEEK, rest={"te-free": ros_range("TE", 25, 24, 26), "te-alt": ros_range("TE", 26, 24, 28)})
+    move = next(move for move in result["moves"] if move["position"] == "TE")
+    assert (move["drop"] or {}).get("basis") != "cross_position"
+
+
+def test_final_week_protected_starter_text_never_promises_a_rest_of_season_release():
+    status = final_league(week={"wr-free": rank("WR", 50)})["ros_value"]["drop_status"]
+    assert "final fantasy week" in status["wr2"]["reason"] and "rest of the season" not in status["wr2"]["reason"]
+
+
+# --- waiver.depth_insurance.provisional.v1 (DESIGN Q1–Q12) ---------------------------------------------------------------------------
+
+QB_WEEK = {"qb-free": rank("QB", 14, expert_best_rank=12, expert_worst_rank=16), "qb-late": rank("QB", 15, expert_best_rank=13, expert_worst_rank=17),
+           "qb-early": rank("QB", 14, expert_best_rank=12, expert_worst_rank=16)}
+QB_ROS = {"qb-free": ros_range("QB", 20, 18, 22), "qb-late": ros_range("QB", 21, 19, 23), "qb-early": ros_range("QB", 20, 18, 22)}
+NO_TE_POOL = [item for item in FREE_AGENTS if item["position"] != "TE"]
+
+
+def thin_qb(roster=None, *, qb_candidates=None, pool=None, health="HEALTHY", **overrides):
+    """Q1 shape: one QB (target 2) and every other position exactly at its depth target, so nothing is releasable."""
+    roster = roster or [{**player("qb", "QB", "CIN", index=0), "health_state": health}, *starters_core()[1:], player("rb-3", "RB", "MIA", starter=False),
+                        player("wr-4", "WR", "NE", starter=False), player("te-2", "TE", "KC", starter=False)]
+    candidates = list(qb_candidates if qb_candidates is not None else [candidate("qb-free", "QB", "DEN")]) + list(pool or [])
+    return decide(roster, candidates, this_week={**SURPLUS_WEEK, **QB_WEEK, "te-2": rank("TE", 30)}, rest_of_season={**SURPLUS_ROS, **QB_ROS, "te-2": ros("TE", 30)},
+                  slots=FULL_SLOTS, **overrides)
+
+
+def insured(roster=None, *, candidates=None, **overrides):
+    """Q2 shape: the 14-player surplus roster (one QB) with releasable surplus RB/WR depth and a QB on waivers."""
+    return surplus_league(roster, candidates=[candidate("qb-free", "QB", "DEN")] + NO_TE_POOL if candidates is None else candidates,
+                          week={**QB_WEEK, **overrides.pop("week", {})}, rest={**QB_ROS, **overrides.pop("rest", {})}, **overrides)
+
+
+def qb_item(result):
+    [item] = result["insurance"]["items"]
+    return item
+
+
+def test_q1_insurance_without_a_releasable_player_hides_save_faab_and_says_no_verified_release():
+    result = thin_qb(final_week=WEEK + 1)
+    item = qb_item(result)
+    assert result["moves"] == [] and result["verdict"]["state"] == "PASS"
+    assert (item["state"], item["options"], [cand["player_id"] for cand in item["candidates"]]) == ("CANDIDATE_NO_RELEASE", [], ["qb-free"])
+    assert item["reason"].startswith("No verified release available")
+    assert result["verdict"]["save_faab"] is False and result["verdict"]["save_faab_text"] is None
+    plan = build_manager_plan(result)
+    assert plan["save_faab"]["answer"] == "No" and plan["backup_option"]["state"] == "INSURANCE"
+    assert "no verified release available" in " ".join(plan["who_to_drop"]["insurance"])
+
+
+def test_q2_insurance_lists_releasable_options_with_consequences_and_never_enters_priority_moves():
+    result = insured(starters_core() + bench_with("wr-5", health_state="OUT"), final_week=WEEK + 1)
+    item = qb_item(result)
+    assert (item["state"], item["confidence"], item["urgency"], item["material"]) == ("AVAILABLE_WITH_RELEASE", "PRELIMINARY", "OPTIONAL", False)
+    assert result["insurance"]["enters_priority_moves"] is False and not any(move["position"] == "QB" for move in result["moves"])
+    wr5 = next(option for option in item["options"] if option["player_id"] == "wr-5")
+    assert (wr5["depth_before"], wr5["depth_after"], wr5["depth_target"], wr5["safety"]["state"]) == (5, 4, 4, "SAFE")
+    assert "Out this week" in wr5["consequence"] and "gives up Week 12 availability" in wr5["consequence"]
+    assert item["options_label"] == "alternatives — choose one, not cumulative"
+    # R1: trigger first, then the candidates; no "optional insurance" sentence that reads as a standing move.
+    assert item["trigger"].startswith("ONLY IF qb is ruled out before ") and ": add qb-free" in item["trigger"] and "If qb is active: no move." in item["trigger"]
+    assert "optional insurance" not in item["trigger"]
+
+
+def test_q3_options_follow_the_engine_drop_order_and_name_no_default_drop():
+    result = insured(final_week=WEEK + 1)
+    item = qb_item(result)
+    releasable = [entry["player_id"] for entry in result["drop_candidates"]["players"] if entry["state"] == "RELEASABLE"]
+    assert [option["player_id"] for option in item["options"]] == releasable and len(releasable) >= 2
+    assert [option["first_in_order"] for option in item["options"]] == [True] + [False] * (len(releasable) - 1)
+    assert not any(word in json.dumps(item).lower() for word in ("recommended drop", "suggested drop", "best drop"))
+
+
+def test_insurance_release_order_follows_the_engine_not_a_named_player():
+    # "Evans is never hard-coded": an Out bench player is offered in the engine's order, not promoted to first.
+    item = qb_item(insured(starters_core() + bench_with("wr-5", health_state="OUT"), final_week=WEEK + 1))
+    order = [option["player_id"] for option in item["options"]]
+    assert "wr-5" in order and order[0] != "wr-5"
+
+
+def test_q4_candidate_on_bye_is_excluded_and_save_faab_may_show():
+    result = thin_qb(byes=("DEN",))
+    assert qb_item(result)["state"] == "NO_CANDIDATE"
+    assert result["verdict"]["save_faab"] is True
+
+
+def test_q5_locked_candidate_is_excluded():
+    assert qb_item(thin_qb(locked_games=(("DEN", "SEA"),)))["state"] == "NO_CANDIDATE"
+
+
+def test_q6_locked_starter_needs_no_insurance():
+    # R1 (Analyst 1): before the final week a locked starter leaves an informational next-week line, never a move or a Save-FAAB blocker.
+    item = qb_item(thin_qb(locked_games=(("CIN", "SEA"),)))
+    assert item["state"] == "NEXT_WEEK_INFO" and item["urgency"] == "INFORMATIONAL" and "Informational, not a move." in item["trigger"]
+    assert all(cand["kickoff_state"] == "OWN_WINDOW" and "addable until his own kickoff" in cand["kickoff_text"] for cand in item["candidates"])
+    final = qb_item(thin_qb(locked_games=(("CIN", "SEA"),), final_week=WEEK))
+    assert final["state"] == "NOT_APPLICABLE" and final["reason"] == "Insurance no longer actionable — qb's game is locked."
+
+
+def test_q7_out_starter_is_left_to_the_must_fill_check():
+    assert qb_item(thin_qb(health="OUT"))["state"] == "NOT_APPLICABLE"
+
+
+def test_q8_questionable_starter_is_at_risk_and_a_later_kickoff_is_listed_first():
+    schedule, bye_rows = week_evidence()
+    kickoffs = {"DEN": NOW + timedelta(hours=20), "CIN": NOW + timedelta(days=1), "LAC": NOW + timedelta(days=2)}
+    for row in schedule:
+        for team, kickoff in kickoffs.items():
+            if team in (row["home_team"], row["away_team"]):
+                row["game_time_utc"] = kickoff.isoformat()
+    assert len({row["game_time_utc"] for row in schedule if {row["home_team"], row["away_team"]} & set(kickoffs)}) == 3
+    result = thin_qb(health="QUESTIONABLE", qb_candidates=[candidate("qb-early", "QB", "DEN"), candidate("qb-late", "QB", "LAC")],
+                     schedule_rows=schedule, bye_rows=bye_rows)
+    item = qb_item(result)
+    assert item["label"] == "INSURANCE — STARTER AT RISK (Questionable)"
+    assert [(cand["player_id"], cand["kickoff_state"]) for cand in item["candidates"]] == [("qb-late", "LATE_SWAP_COVER"), ("qb-early", "EARLY_KICKOFF")]
+    assert item["candidates"][0]["kickoff_text"] == "late-swap cover"
+    assert item["candidates"][1]["kickoff_text"].startswith("covers only news known before his kickoff")
+    assert result["moves"] == [] and item["material"] is False
+
+
+def test_q9_two_quarterbacks_need_no_insurance():
+    roster = starters_core() + surplus_bench()[:-1] + [player("qb-2", "QB", "MIN", starter=False)]
+    assert qb_item(insured(roster))["state"] == "NOT_APPLICABLE"
+
+
+def test_q10_contradictory_team_needs_offer_no_insurance():
+    item = qb_item(thin_qb(team_needs={"QB": {"state": "AVAILABLE", "rostered_or_eligible": 99}}))
+    assert (item["state"], item["options"], item["candidates"]) == ("UNAVAILABLE", [], [])
+
+
+def test_q11_open_roster_spot_needs_no_release():
+    roster = [player("qb", "QB", "CIN", index=0), *starters_core()[1:], player("rb-3", "RB", "MIA", starter=False), player("wr-4", "WR", "NE", starter=False),
+              player("te-2", "TE", "KC", starter=False)]
+    item = qb_item(thin_qb(roster, capacity=len(roster) + 1))
+    assert (item["state"], item["options"]) == ("AVAILABLE_OPEN_SPOT", [])
+
+
+def test_q12_a_release_already_used_by_an_executable_move_is_not_offered():
+    result = insured(candidates=[candidate("qb-free", "QB", "DEN")] + FREE_AGENTS)
+    used = {move["drop"]["player_id"] for move in result["moves"] if move["decision"] in ("ADD", "ADD_DROP") and move.get("drop")}
+    assert used and not used & {option["player_id"] for option in qb_item(result)["options"]}
+
+
+def test_manager_plan_action_rows_restate_insurance_and_kickoffs_without_bids_or_probabilities():
+    result = insured(candidates=[candidate("qb-free", "QB", "DEN")] + FREE_AGENTS, final_week=WEEK + 1)
+    plan = build_manager_plan(result)
+    assert plan["backup_option"]["state"] == "INSURANCE" and "alternatives — choose one, not cumulative" in " ".join(plan["who_to_drop"]["insurance"])
+    assert plan["save_faab"]["answer"] == "No"
+    # R1 (UX B2): numbered deadlines in time order; the insured starter's kickoff is one of them.
+    assert [line.split(".")[0] for line in plan["before_kickoff"]] == [str(index) for index in range(1, len(plan["before_kickoff"]) + 1)]
+    assert any("qb (QB) kicks off" in line for line in plan["before_kickoff"]) and not any("Earliest relevant lock" in line for line in plan["before_kickoff"])
+    text = json.dumps({key: plan[key] for key in ("backup_option", "who_to_drop", "save_faab", "before_kickoff")})
+    assert "%" not in text and "$" not in text
+    no_insurance = build_manager_plan(thin_qb(byes=("DEN",)))
+    assert no_insurance["backup_option"] == {"state": "NONE", "text": "None needed"} and no_insurance["save_faab"]["answer"] == "Yes"
+
+
+# --- REPAIR ROUND R1 ------------------------------------------------------------------------------------------------------------------
+
+def must_fill_cannot_play(final_week, *, health="OUT", byes=(), freshness="FRESH", **overrides):
+    """Guardian G1 shape: QB/WR slots; the WR starter cannot play and no bench WR exists, so the slot is a MUST_FILL on a full roster."""
+    roster = [player("qb1", "QB", "KC", index=0), {**player("wr1", "WR", "BUF", index=1, health=health), "health_freshness_state": freshness},
+              player("rb9", "RB", "LAR", starter=False), player("te9", "TE", "SEA", starter=False)]
+    return decide(roster, [candidate("wr-free", "WR", "DEN")], this_week={"qb1": rank("QB", 5), "wr-free": rank("WR", 20)},
+                  rest_of_season={"qb1": ros("QB", 5), "wr1": ros("WR", 60), "wr-free": ros("WR", 30), "rb9": ros("RB", 50), "te9": ros("TE", 30)},
+                  slots=("QB", "WR"), byes=byes, final_week=final_week, **overrides)
+
+
+def wr_move(result):
+    return next(move for move in result["moves"] if move["position"] == "WR")
+
+
+@pytest.mark.parametrize("health,byes", [("OUT", ()), ("HEALTHY", ("BUF", "NYJ"))])
+def test_r1_g1_final_week_must_fill_releases_the_slot_occupant_who_cannot_play(health, byes):
+    move = wr_move(must_fill_cannot_play(WEEK, health=health, byes=byes))
+    assert (move["decision"], move["drop"]["player_id"], move["drop"]["role"], move["drop"]["basis"]) == ("ADD_DROP", "wr1", "SLOT_OCCUPANT", "final_week")
+    assert move["drop"]["cannot_play"]
+
+
+def test_r1_g1_protected_slot_occupant_is_never_released(monkeypatch):
+    import services.waiver_roster_decision as engine
+    original = engine._drop_hold
+    monkeypatch.setattr(engine, "_drop_hold", lambda member, context: ("PROTECTED", "wr1 is protected: test") if member["id"] == "wr1" else original(member, context))
+    assert not released(must_fill_cannot_play(WEEK), "wr1")
+
+
+def test_r1_g1_locked_or_stale_slot_occupant_is_never_released():
+    assert not released(must_fill_cannot_play(WEEK, locked_games=(("BUF", "NYJ"),)), "wr1")
+    assert not released(must_fill_cannot_play(WEEK, freshness="STALE"), "wr1")
+
+
+def test_r1_g1_non_final_week_is_unchanged_by_the_cannot_play_release():
+    move = wr_move(must_fill_cannot_play(WEEK + 1))
+    assert (move.get("drop") or {}).get("basis") != "final_week"
+
+
+def test_r1_final_week_protect_text_never_cites_rest_of_season_value():
+    for result in (surplus_league(final_week=WEEK), final_league()):
+        for status in result["ros_value"]["drop_status"].values():
+            assert "rest-of-season" not in status["reason"].lower() and "rest of the season" not in status["reason"].lower()
+
+
+def test_r1_final_week_releasable_order_uses_this_week_rank_not_rest_of_season():
+    # wr-4 is WR 17 this week (ROS 15); wr-5 is WR 16 this week (ROS 28): by this week wr-4 is the weaker, so he is listed first.
+    order = [entry["player_id"] for entry in surplus_league(final_week=WEEK)["drop_candidates"]["players"] if entry["state"] == "RELEASABLE"]
+    assert order.index("wr-4") < order.index("wr-5")
+    assert "final fantasy week" not in surplus_league(final_week=WEEK + 1)["drop_candidates"]["rule"]
+
+
+def test_r1_who_to_drop_names_the_move_drop_first_and_insurance_only_behind_the_trigger():
+    result = insured(starters_core() + bench_with("wr-5", health_state="OUT"), final_week=WEEK + 1)
+    plan = build_manager_plan(result)
+    lines = plan["who_to_drop"]["insurance"]
+    assert all(line.startswith("Only if you add QB insurance: release ONE of ") for line in lines)
+    assert "wr-5 (WR; Out this week; you lose him for Week 12)" in " ".join(lines)
+    if plan["best_move"]:
+        assert plan["who_to_drop"]["text"].endswith(f"part of Priority Move #{plan['best_move']['priority']}.") and "wr-5" not in plan["who_to_drop"]["text"]
+    assert plan["backup_option"]["text"].startswith("ONLY IF qb is ruled out before ")
+
+
+def test_r1_before_kickoff_lists_the_insured_starter_first_when_his_game_is_earliest():
+    schedule, bye_rows = week_evidence()
+    for row in schedule:
+        if "CIN" in (row["home_team"], row["away_team"]):
+            row["game_time_utc"] = (NOW + timedelta(hours=2)).isoformat()
+    plan = build_manager_plan(insured(final_week=WEEK + 1, schedule_rows=schedule, bye_rows=bye_rows))
+    assert plan["before_kickoff"][0].startswith("1. ") and "qb (QB) kicks off" in plan["before_kickoff"][0]
+    assert all("Saints's" not in line and "s's " not in line for line in plan["before_kickoff"])
+
+
+def test_r1_plan_protect_and_monitor_come_from_the_shared_watchlist():
+    result = insured(starters_core() + bench_with("wr-5", health_state="OUT"), final_week=WEEK + 1)
+    plan = build_manager_plan(result)
+    watch = result["watchlist"]
+    assert plan["monitor_rows"] == [entry["text"] for entry in watch["monitor"]]
+    assert any(entry["kind"] == "INSURANCE_TRIGGER" and "(insurance trigger)" in entry["text"] for entry in watch["monitor"])
+    assert any(entry["kind"] == "OUT_NEXT_WEEK" and entry["player"] == "wr-5" for entry in watch["monitor"])
+    assert all(".;" not in line and not line.endswith(".") for line in plan["protect"])
+
+
+def test_r1_rank_validity_shows_expiry_or_an_explicit_insufficient_line():
+    available = insured(final_week=WEEK + 1)["rank_validity"]
+    assert available["state"] == "AVAILABLE" and available["text"].startswith(f"Week {WEEK} ranks valid until ")
+    missing = decide([player("wr-start", "WR", "KC", index=0)], [candidate("wr-free", "WR", "DEN")], capacity=2)["rank_validity"]
+    assert missing["state"] == "INSUFFICIENT" and missing["text"].startswith("INSUFFICIENT:")
+
+
+def test_r1_g3_final_week_no_add_text_only_for_pass_or_optional_states():
+    final_pass = thin_qb(final_week=WEEK, byes=("DEN",))
+    assert final_pass["verdict"]["state"] == "PASS" and final_pass["verdict"]["final_week_text"]
+    insufficient = decide([player("wr-start", "WR", "KC", index=0)], [candidate("wr-free", "WR", "DEN")], capacity=2, final_week=WEEK)
+    assert insufficient["verdict"]["state"] == "INSUFFICIENT_EVIDENCE"
+    assert insufficient["verdict"]["final_week_text"].startswith("No supported add yet — this week's evidence is incomplete")
+    act = must_fill_cannot_play(WEEK, locked_games=(("DEN", "SEA"),))
+    assert (act["verdict"]["state"], act["verdict"]["counts"]["executable"], act["verdict"]["final_week_text"]) == ("ACT", 0, None)
+
+
+def test_r1_d5_no_release_insurance_is_never_described_as_available():
+    detail = thin_qb(final_week=WEEK + 1)["verdict"]["detail"]
+    assert "no verified release is available" in detail and "insurance is available" not in detail
+
+
+def test_r1_insurance_states_the_starter_health_retrieval_time_or_that_it_is_not_recorded():
+    roster = [{**player("qb", "QB", "CIN", index=0), "injury_updated_at": "2026-11-14T18:30:00+00:00"}, *starters_core()[1:],
+              player("rb-3", "RB", "MIA", starter=False), player("wr-4", "WR", "NE", starter=False), player("te-2", "TE", "KC", starter=False)]
+    known = qb_item(thin_qb(roster, final_week=WEEK + 1))
+    assert known["health_as_of_text"].startswith("Sleeper health status as of 2026-11-14 18:30 UTC (retrieval time, not report time)")
+    assert qb_item(thin_qb(final_week=WEEK + 1))["health_as_of_text"].startswith("Sleeper health retrieval time is not recorded")
+
+
+# R2 (batch C1): final-week Out starter with bench cover, final-week move-card wording, Save FAAB with insurance.
+ROS_TEXT = re.compile(r"rest[- ]of[- ](the[- ])?season|\bROS ECR\b", re.I)
+
+
+def test_r2_final_week_out_starter_with_bench_cover_is_released_ahead_of_the_bench():
+    # wr2 (starter) is Out, bench wr3 covers his slot; wr-free ranks ahead of wr3 this week. wr2 scores nothing in the final week, so he goes.
+    result = final_league(health={"wr2": "OUT"})
+    [move] = [move for move in result["moves"] if move["decision"] == "ADD_DROP"]
+    assert (move["add"]["player_id"], move["drop"]["player_id"], move["drop"]["basis"], move["drop"]["role"]) == ("wr-free", "wr2", "final_week", "CANNOT_PLAY_STARTER")
+    assert move["drop"]["confidence"] == "ESTABLISHED" and move["drop"]["safety"]["state"] == "SAFE"
+    assert result["ros_value"]["drop_status"]["wr2"]["state"] == "SAFE"
+
+
+def test_r2_non_final_week_out_starter_with_bench_cover_is_unchanged():
+    result = final_league(final_week=WEEK + 1, health={"wr2": "OUT"})
+    assert not released(result, "wr2")
+    for move in result["moves"]:
+        assert (move.get("drop") or {}).get("basis") != "final_week" and move["value_combination"] != "FINAL_WEEK"
+        assert "final_week" not in (move.get("rest_of_season") or {})
+
+
+def test_r2_final_week_stale_out_starter_is_not_released_on_that_basis():
+    roster = ([player(pid, pos, team, index=index) for pid, pos, team, index in FINAL_ROSTER if pid != "wr2"]
+              + [{**player("wr2", "WR", "CIN", index=2, health="OUT"), "health_freshness_state": "STALE"}, player("wr3", "WR", "LAR", starter=False)])
+    result = final_league(roster=roster)
+    assert all((move.get("drop") or {}).get("role") != "CANNOT_PLAY_STARTER" for move in result["moves"])
+    status = result["ros_value"]["drop_status"]["wr2"]
+    assert not status["reason"].startswith("Cannot play this week")
+
+
+def test_r2_final_week_protected_out_starter_is_never_released(monkeypatch):
+    import services.waiver_roster_decision as engine
+    original = engine._drop_hold
+    monkeypatch.setattr(engine, "_drop_hold", lambda member, context: ("PROTECTED", "wr2 is protected: test") if member["id"] == "wr2" else original(member, context))
+    assert not released(final_league(health={"wr2": "OUT"}), "wr2")
+
+
+def test_r2_final_week_out_starter_status_never_promises_release_while_kept(monkeypatch):
+    import services.waiver_roster_decision as engine
+    monkeypatch.setattr(engine, "_post_move_safety", lambda add, member, context: {"state": "UNSAFE", "reason": "Test: lineup would not be covered."})
+    status = final_league(health={"wr2": "OUT"})["ros_value"]["drop_status"]["wr2"]
+    assert status["state"] == "UNVERIFIED" and status["reason"].startswith("Cannot play this week") and "if he cannot play" not in status["reason"]
+
+
+@pytest.mark.parametrize("week,blocker_text", [
+    ({"wr-free": rank("WR", 20, expert_best_rank=None, expert_worst_rank=None)}, "expert ranges for this week aren't available, so the edge can't be verified"),
+    ({"wr3": rank("WR", 12), "wr2": rank("WR", 30, expert_best_rank=None, expert_worst_rank=None)}, None),
+])
+def test_r2_final_week_monitor_card_argues_this_week_only(week, blocker_text):
+    result = final_league(week=week)
+    [move] = result["moves"]
+    assert move["decision"] == "MONITOR" and move["value_combination"] == "FINAL_WEEK"
+    assert move["rest_of_season"]["final_week"] and move["rest_of_season"]["text"] == "Final fantasy week — no later weeks to protect."
+    assert move["ros_materiality"] is None
+    assert move["impact"].startswith("Championship-week upgrade over wr2 (WR ECR 20.0 vs 30.0 this week); not executable yet: ")
+    if blocker_text:
+        assert blocker_text in move["impact"]
+    for key in ("impact", "monitor_detail", "why"):
+        assert not ROS_TEXT.search(str(move.get(key) or "").replace("rest-of-season value is not weighed", "")), (key, move.get(key))
+    # Same shape outside the final week keeps the rest-of-season framing.
+    assert final_league(final_week=WEEK + 1, week=week)["moves"][0]["value_combination"] != "FINAL_WEEK"
+
+
+def test_r2_final_week_no_move_save_faab_reason_mentions_the_optional_insurance():
+    result = thin_qb(final_week=WEEK)
+    plan = build_manager_plan(result)
+    assert plan["backup_option"]["state"] == "INSURANCE" and not plan["best_move"]
+    assert plan["save_faab"]["answer"] == "No" and "insurance" in plan["save_faab"]["reason"].lower()
+    assert plan["save_faab"]["reason"].startswith("No supported add — this is the last fantasy week")
+
+
+# R3 (batch C1): a final-week low-cost release shows the final-week REST OF SEASON line; a released starter carries its own role.
+@pytest.mark.parametrize("out_id,role", [("wr-2", "CANNOT_PLAY_STARTER"), ("wr-5", "LOW_COST_BENCH")])
+def test_r3_final_week_low_cost_release_card_hides_rest_of_season_rows(out_id, role):
+    def league(final_week):
+        roster = [{**item, **({"health_state": "OUT"} if item["player_id"] == out_id else {})} for item in starters_core() + surplus_bench()]
+        return surplus_league(roster, candidates=[candidate("def-free", "DEF", "NO")], week=DEF_MATERIAL_WEEK, final_week=final_week)
+    [move] = [move for move in league(WEEK)["moves"] if (move.get("drop") or {}).get("player_id") == out_id]
+    assert (move["drop"]["basis"], move["drop"]["role"]) == ("low_week_cost", role)
+    assert move["rest_of_season"]["final_week"] and move["rest_of_season"]["text"] == "Final fantasy week — no later weeks to protect."
+    assert move["ros_materiality"] is None
+    assert ("final fantasy week the same release also applies to a starter" in move["drop"]["rule"]) is (role == "CANNOT_PLAY_STARTER")
+    # Outside the final week a low-cost release keeps its rest-of-season row and the bench role.
+    for other in league(WEEK + 1)["moves"]:
+        assert "final_week" not in (other.get("rest_of_season") or {}) and (other.get("drop") or {}).get("role") != "CANNOT_PLAY_STARTER"
+
+
+# R3 / Guardian R2-1: final-week cross-position release of a STARTER who cannot play (waiver.low_cost_drop.v1 final-week extension).
+def out_wr_starter(final_week=WEEK, *, health="OUT", stale=False, drop_ids=(), **overrides):
+    """MATERIAL DEF upgrade (def-free) on the 14-player surplus roster; starter wr-2 (SEA, WR slot) has `health`; WR depth 5 vs target 4."""
+    def change(item):
+        if item["player_id"] != "wr-2":
+            return item
+        return {**item, "health_state": health, **({"health_freshness_state": "STALE"} if stale else {})}
+    roster = [change(item) for item in starters_core() + surplus_bench() if item["player_id"] not in drop_ids]
+    return surplus_league(roster, candidates=[candidate("def-free", "DEF", "NO")], week=DEF_MATERIAL_WEEK, final_week=final_week, **overrides)
+
+
+def test_r3_final_week_cross_position_out_starter_is_released_with_a_lineup_instruction():
+    result = out_wr_starter()
+    [move] = [move for move in result["moves"] if released(result, "wr-2") and (move.get("drop") or {}).get("player_id") == "wr-2"]
+    drop = move["drop"]
+    assert (move["decision"], move["add"]["player_id"], drop["basis"], drop["role"], drop["cross_position_release"]) == (
+        "ADD_DROP", "def-free", "low_week_cost", "CANNOT_PLAY_STARTER", True)
+    cover = result["lineup_notes"][0]
+    assert cover["replaces"] == "wr-2" and drop["lineup_change"] == f"Start {cover['player']} at {cover['slot']} after the move."
+    assert drop["reason"].endswith(drop["lineup_change"])
+    plan = build_manager_plan(result)
+    assert plan["who_to_drop"]["text"].endswith(drop["lineup_change"])
+
+
+def test_r3_lineup_instruction_never_invents_a_cover():
+    from services.waiver_roster_decision import _starter_lineup_change
+    member = {"id": "wr-2", "name": "wr-2", "position": "WR", "lineup_slot": "WR"}
+    bench = {"id": "wr-9", "is_starter": False, "position": "WR", "health_fresh": True, "health_state": "HEALTHY",
+             "context": {"lock_state": "OPEN", "bye_verified": True, "on_bye": False}}
+    safe = {"state": "SAFE"}
+    assert _starter_lineup_change({"name": "def-free", "position": "DEF"}, member, {"covers": {}, "active": [bench]}, safe) == "Start a bench WR in his WR slot after the move."
+    assert _starter_lineup_change({"name": "wr-free", "position": "WR"}, member, {}) == "Start wr-free at WR in place of wr-2 after the move."
+
+
+def test_r3_non_final_week_never_releases_the_out_starter_across_positions():
+    result = out_wr_starter(final_week=WEEK + 1)
+    assert not released(result, "wr-2")
+    assert all((move.get("drop") or {}).get("role") != "CANNOT_PLAY_STARTER" and "lineup_change" not in (move.get("drop") or {}) for move in result["moves"])
+
+
+@pytest.mark.parametrize("kwargs", [{"health": "QUESTIONABLE"}, {"health": "DOUBTFUL"}, {"stale": True}, {"locked_games": (("SEA", "ARI"),)}],
+                         ids=["questionable", "doubtful", "stale", "locked"])
+def test_r3_final_week_starter_release_excludes_playable_stale_or_locked_starters(kwargs):
+    assert not released(out_wr_starter(**kwargs), "wr-2")
+
+
+def test_r3_final_week_starter_release_respects_the_depth_target():
+    # Without wr-4, WR depth is 4 = target: releasing wr-2 for a DEF would leave 3 of 4, so the gate blocks it.
+    assert released(out_wr_starter(), "wr-2")
+    assert not released(out_wr_starter(drop_ids=("wr-4",)), "wr-2")
+
+
+def test_r3_final_week_starter_release_requires_a_safe_post_move_lineup(monkeypatch):
+    import services.waiver_roster_decision as engine
+    real = engine._post_move_safety
+    monkeypatch.setattr(engine, "_post_move_safety", lambda add, member, context: {"state": "UNSAFE", "reason": "Test: the lineup would not fill."}
+                        if member and member["id"] == "wr-2" else real(add, member, context))
+    assert not released(out_wr_starter(), "wr-2")
+
+
+# R4 / R3-D1: the generic "Start a bench <POS>" line only when a playable bench player at that position exists; else a lineup reset.
+RESET_LINE = "Reset your lineup after the move so every starting slot is filled (the post-move lineup check passed with a different arrangement)."
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"health": "OUT", "extra_out": ("wr-4", "wr-5")},
+    {"health": "OUT", "locked_games": (("NE", "SF"),)},
+], ids=["all_bench_wr_out", "bench_wrs_locked"])
+def test_r4_generic_bench_line_needs_a_playable_bench_player(kwargs):
+    extra_out = kwargs.pop("extra_out", ())
+    roster = [{**item, **({"health_state": "OUT"} if item["player_id"] in ("wr-2", *extra_out) else {})} for item in starters_core() + surplus_bench()]
+    result = surplus_league(roster, candidates=[candidate("def-free", "DEF", "NO")], week=DEF_MATERIAL_WEEK, final_week=WEEK,
+                            **{key: value for key, value in kwargs.items() if key != "health"})
+    lines = [move["drop"]["lineup_change"] for move in result["moves"] if (move.get("drop") or {}).get("lineup_change")]
+    assert lines and not any(line.startswith("Start a bench WR") for line in lines), lines
+    for move in result["moves"]:
+        if (move.get("drop") or {}).get("lineup_change") == RESET_LINE:
+            assert move["drop"]["safety"]["state"] == "SAFE"
+
+
+def test_r4_lineup_change_never_claims_a_passed_check_without_one():
+    from services.waiver_roster_decision import _starter_lineup_change
+    member = {"id": "wr-2", "name": "wr-2", "position": "WR", "lineup_slot": "WR"}
+    assert _starter_lineup_change({"name": "def-free", "position": "DEF"}, member, {"active": []}, {"state": "SAFE"}) == RESET_LINE
+    assert _starter_lineup_change({"name": "def-free", "position": "DEF"}, member, {"active": []}, {"state": "UNSAFE"}) is None

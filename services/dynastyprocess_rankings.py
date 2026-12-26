@@ -8,6 +8,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -96,10 +97,70 @@ def _week_coverage(rows, *, start, week, active):
             "latest_source_week": max(weeks) if weeks else None, "undated_rows": undated}
 
 
-def _fetch(url):
-    response = requests.get(url, timeout=30, headers={"User-Agent": "fantasy-intelligence-private-rankings/1.0"})
-    response.raise_for_status()
-    return response.content
+FETCH_ATTEMPTS = 3
+FETCH_BACKOFF_SECONDS = (1, 3)
+# A retry (backoff included) is started only while the elapsed time stays within this budget, and each request's timeout is capped at the
+# time left in it, so the whole fetch stays near the deadline. The per-request timeout is short enough that one full-length timeout can
+# still be retried within the deadline (10 s + 1 s backoff + 10 s < 25 s).
+FETCH_REQUEST_TIMEOUT_SECONDS = 10
+FETCH_RETRY_DEADLINE_SECONDS = 25
+
+
+class RankingFetchError(Exception):
+    """A rankings download that failed after its retries; carries the URL (query string removed) and the HTTP status when one was returned."""
+
+    def __init__(self, url, status=None, cause=None, attempts=1):
+        self.url = str(url or "").split("?", 1)[0]
+        self.status = status
+        self.cause = cause
+        self.attempts = attempts
+        detail = f"HTTP {status}" if status is not None else type(cause).__name__ if cause is not None else "error"
+        super().__init__(f"{self.url} ({detail} after {attempts} attempt{'s' if attempts != 1 else ''})")
+
+
+def _transient_status(status):
+    return status == 429 or (isinstance(status, int) and 500 <= status <= 599)
+
+
+def _fetch(url, *, get=None, sleep=None, attempts=FETCH_ATTEMPTS, backoff=FETCH_BACKOFF_SECONDS, deadline=FETCH_RETRY_DEADLINE_SECONDS, clock=None):
+    """GET one ranking artifact. Transient failures (HTTP 429/5xx, connection errors, timeouts) are retried up to `attempts` times with a short
+    backoff, but a retry is started only while elapsed time plus its backoff stays within `deadline` seconds; any other 4xx fails at once.
+    Validation, checksums and caching are unchanged: only the bytes of a 2xx response are returned."""
+    get = get or requests.get
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    attempts = max(1, int(attempts or 1))
+    started = clock()
+    status, cause, attempt = None, None, 0
+    for attempt in range(1, attempts + 1):
+        status, cause = None, None
+        try:
+            remaining = deadline - (clock() - started)
+            timeout = max(1, min(FETCH_REQUEST_TIMEOUT_SECONDS, remaining))
+            response = get(url, timeout=timeout, headers={"User-Agent": "fantasy-intelligence-private-rankings/1.0"})
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int) and status >= 400:
+                if not _transient_status(status):
+                    raise RankingFetchError(url, status=status, attempts=attempt)
+            else:
+                response.raise_for_status()
+                return response.content
+        except RankingFetchError:
+            raise
+        except (requests.ConnectionError, requests.Timeout) as error:
+            cause = error
+        if attempt < attempts:
+            delay = backoff[min(attempt - 1, len(backoff) - 1)] if backoff else 0
+            if clock() - started + delay > deadline:
+                break
+            sleep(delay)
+    raise RankingFetchError(url, status=status, cause=cause, attempts=attempt)
+
+
+def _refresh_error_text(error):
+    if isinstance(error, RankingFetchError):
+        return f"Ranking refresh failed: {type(error.cause).__name__ if error.cause is not None else 'HTTPError'} — {error}"
+    return f"Ranking refresh failed: {type(error).__name__}"
 
 
 def acquire(fetch=_fetch):
@@ -297,7 +358,11 @@ def refresh(path, *, fetch=_fetch, now=None, force=False, scope=None):
     try:
         snapshot = {**acquire(fetch), "last_successful_refresh": now.isoformat(), "refresh_error": None}
     except Exception as error:
-        snapshot["refresh_error"] = f"Ranking refresh failed: {type(error).__name__}"
+        snapshot["refresh_error"] = _refresh_error_text(error)
+        if isinstance(error, RankingFetchError):
+            snapshot["refresh_error_detail"] = {"url": error.url, "status": error.status, "attempts": error.attempts}
+        else:
+            snapshot.pop("refresh_error_detail", None)
     snapshot["last_attempt"] = now.isoformat()
     if scope is not None:
         snapshot["scope"] = scope

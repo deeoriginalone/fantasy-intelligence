@@ -27,11 +27,11 @@ check must pass. Ranks are still never compared across positions.
 from __future__ import annotations
 
 import logging
-
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any, Mapping, Sequence
 
-from services.game_lock import build_game_lock
+from services.game_lock import build_game_lock, kickoff_display
 from services.schedule_bye_evidence import team_bye_evidence
 from services.team_codes import canonical_team
 from services.team_needs import team_needs_contract
@@ -63,7 +63,7 @@ ROS_IDENTITY_FAILURES = frozenset({"PROVIDER_ID_ABSENT_FROM_CROSSWALK", "SLEEPER
                                    "CONTEXTUAL_IDENTITY_AMBIGUOUS", "TEAM_DEFENSE_IDENTITY_UNVERIFIED", "DUPLICATE_RANK_PLAYER_ID"})
 HEALTH_RISK_STATES = ("QUESTIONABLE", "DOUBTFUL")
 MOVE_STATE_LABELS = {
-    "ADD_DROP": "ADD + DROP", "ADD_DROP_CROSS": "ADD + DROP — CROSS-POSITION", "ADD_DROP_LOW_COST": "ADD + DROP — PLAYER WHO CANNOT PLAY THIS WEEK", "ADD": "ADD — OPEN ROSTER SPOT", "NO_SAFE_DROP": "MONITOR — NO SAFE DROP VERIFIED",
+    "ADD_DROP": "ADD + DROP", "ADD_DROP_FINAL_WEEK": "ADD + DROP — CHAMPIONSHIP WEEK", "ADD_DROP_CROSS": "ADD + DROP — CROSS-POSITION", "ADD_DROP_LOW_COST": "ADD + DROP — PLAYER WHO CANNOT PLAY THIS WEEK", "ADD": "ADD — OPEN ROSTER SPOT", "NO_SAFE_DROP": "MONITOR — NO SAFE DROP VERIFIED",
     "ROS_VALUE_UNAVAILABLE": "MONITOR — ROS VALUE UNAVAILABLE", "QUESTIONABLE": "MONITOR — HEALTH DESIGNATION",
     "FLEX_CROSS_POSITION": "MONITOR — CROSS-POSITION CHOICE REQUIRED", "NO_CANDIDATE": "MONITOR — NO VERIFIED REPLACEMENT",
     "ROS_EDGE_NOT_MATERIAL": "MONITOR — CLOSE ROS CALL", "ROS_MATERIALITY_UNVERIFIED": "MONITOR — ROS MATERIALITY UNVERIFIED",
@@ -95,7 +95,43 @@ LOW_COST_DROP_RULE = ("For a must-fill or this-week upgrade, when no same-positi
                       "before a playable starter, if he is not protected or locked, his position stays at or above its supported depth target after the "
                       "release, and every starting slot, including FLEX, stays fillable. No rest-of-season edge is required for him; Questionable or "
                       "healthy players keep the normal rule. Ranks are never compared across positions.")
+LOW_COST_STARTER_RULE = (" In the league's final fantasy week the same release also applies to a starter at another position who cannot play this week "
+                         "(fresh Out or IR, or a verified bye): his slot must stay fillable after the release.")
 DROP_CANDIDATES_CONTRACT_ID = "waiver.drop_candidates.v1"
+FINAL_WEEK_DROP_RULE_ID = "waiver.final_week_drop.v1"
+FINAL_WEEK_DROP_RULE = ("In the league's verified final fantasy week, a release for a must-fill or current-week upgrade is judged on this week only: a "
+                        "same-position player may be released when his fresh this-week consensus rank is strictly worse than the add's, every hold passes "
+                        "(not already used, not protected, game not locked) and every starting slot stays fillable. A same-position starter who cannot "
+                        "play this week (fresh Out/IR, or a verified bye) goes first, then a bench player who cannot play (the existing low-cost release); "
+                        "then bench players, worst this-week rank first, then the replaced starter. Rest-of-season value is not consulted. Non-overlapping expert ranges: ESTABLISHED; "
+                        "overlapping ranges: PRELIMINARY; missing ranges: no release. Cross-position releases stay rest-of-season gated.")
+FINAL_WEEK_CROSS_NOTE = ("Cross-position releases stay ROS-gated in the final week (no this-week cross-position rule exists yet), and none was "
+                         "verified here.")
+FINAL_WEEK_REST_TEXT = "Final fantasy week — no later weeks to protect."
+FINAL_WEEK_BLOCKER_TEXT = {
+    "FINAL_WEEK_SEPARATION_UNVERIFIED": "expert ranges for this week aren't available, so the edge can't be verified",
+    "FINAL_WEEK_ROSTER_AHEAD_THIS_WEEK": "every same-position player who could be released ranks at or ahead of the add this week",
+    "FINAL_WEEK_ROSTER_UNRANKED": "the player who would be released has no current-week rank, so he is not treated as worse this week",
+    "FINAL_WEEK_CANDIDATE_UNRANKED": "the add has no current-week rank, so a release can't be verified",
+    "LINEUP_COVERAGE": "no release keeps every starting slot filled this week",
+    "PROTECTED": "the players who could be released are protected this week",
+    "LOCK_UNVERIFIED": "the players who could be released are locked or their lock state is unverified",
+    "DROP_ALREADY_USED": "the only releasable player is already the drop for a higher-priority move",
+    "NO_SAME_POSITION_RELEASE": "no same-position player on your active roster can be released",
+}
+FINAL_WEEK_NO_ADD_TEXT = "No supported add — this is the last fantasy week, so unspent FAAB has no later use in this season"
+FINAL_WEEK_INCOMPLETE_TEXT = ("No supported add yet — this week's evidence is incomplete, so check again before kickoff; this is the last fantasy week, "
+                              "so unspent FAAB has no later use in this season")
+INSURANCE_CONTRACT_ID = "waiver.depth_insurance.provisional.v1"
+# Allow-list: positions whose starting slot only that position can fill. TE is deferred (owner decision); K and DEF have their own cards.
+INSURANCE_POSITIONS = ("QB",)
+INSURANCE_AVAILABLE_STATES = ("AVAILABLE_WITH_RELEASE", "AVAILABLE_OPEN_SPOT", "CANDIDATE_NO_RELEASE")
+INSURANCE_STATE_ORDER = ("AVAILABLE_WITH_RELEASE", "AVAILABLE_OPEN_SPOT", "CANDIDATE_NO_RELEASE", "NEXT_WEEK_INFO", "NO_CANDIDATE", "NOT_APPLICABLE", "UNAVAILABLE")
+INSURANCE_RULE = ("Optional, PRELIMINARY insurance for an allow-listed position whose active count after the Priority Moves equals its required starters "
+                  "and is below its depth target: healthy, identity-verified, unrostered, unlocked available players not on a bye this week, ordered by "
+                  "this-week consensus (a later kickoff is preferred when expert ranges overlap). A release may come only from the engine's existing "
+                  "RELEASABLE drop candidates not already used by a Priority Move; each is an alternative, not cumulative. Insurance never enters the "
+                  "Priority Moves, is never MATERIAL and never changes the verdict.")
 MANAGER_PLAN_CONTRACT_ID = "waiver.manager_plan.v1"
 VALUE_BID_UNAVAILABLE = "VALUE-BASED BID UNAVAILABLE"
 CURRENT_WEEK_NOT_YET_PUBLISHED = "CURRENT_WEEK_NOT_YET_PUBLISHED"
@@ -196,7 +232,8 @@ def week_context(team: Any, *, season: Any, week: Any, bye_rows: Sequence[Mappin
     lock = build_game_lock(code, schedule_rows=schedule_rows, season=season, week=week, now=now, is_bye=on_bye,
                            bye_authoritative=True if on_bye else None, mode=mode, max_age_seconds=schedule_max_age_seconds)
     return {"team": code, "bye_verified": bye_verified, "on_bye": on_bye, "bye_week": bye.get("bye_week"), "lock_state": lock.get("state"),
-            "lock_reason": lock.get("reason"), "opponent": lock.get("opponent"), "venue": lock.get("venue"), "kickoff_display": lock.get("kickoff_display")}
+            "lock_reason": lock.get("reason"), "opponent": lock.get("opponent"), "venue": lock.get("venue"), "kickoff_display": lock.get("kickoff_display"),
+            "kickoff_utc": lock.get("kickoff_utc")}
 
 
 def _valid_week(season: Any, week: Any) -> bool:
@@ -560,6 +597,10 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
         "team_needs": {"state": "UNAVAILABLE", "positions": {}, "source": "shared team-needs contract",
                        "reason": "Team needs were not evaluated because the roster comparison did not run."},
         "drop_candidates": {"contract_id": DROP_CANDIDATES_CONTRACT_ID, "state": "UNAVAILABLE", "players": [], "rule": None},
+        "insurance": {"contract_id": INSURANCE_CONTRACT_ID, "state": "UNAVAILABLE", "items": [], "rule": INSURANCE_RULE,
+                      "reason": "Insurance was not evaluated because the roster comparison did not run."},
+        "protect": [], "kickoffs": {}, "watchlist": {"protect": [], "locked": [], "monitor": []},
+        "rank_validity": _rank_validity(week_summary, week),
         "faab": {"state": balance.get("state") or "UNAVAILABLE", "remaining": balance.get("remaining") if balance.get("state") == "AVAILABLE" else None,
                  "budget": balance.get("budget") if balance.get("state") == "AVAILABLE" else None, "disclosure": FAAB_DISCLOSURE},
         "move_checker_focus": None,
@@ -628,6 +669,7 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
     protected = set()
     protections = {}
     covering = []
+    covers = {}  # occupant id -> the bench player the engine verified to cover his slot (used for a final-week starter release's lineup line)
     for need in sorted(needs, key=lambda item: (len(item["coverage_positions"]) > 1, item["index"])):
         cover, leaders = _coverage(need, bench, protected)
         if leaders:
@@ -651,6 +693,8 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
                                         + f" ({'verified bye' if need['trigger'] == 'BYE' else 'empty slot' if need['trigger'] == 'EMPTY_SLOT' else 'injury'}).")
             need["coverage"] = cover
             covering.append({**cover, "lineup_slot": need["slot"], "covering_for": (need.get("occupant") or {}).get("name")})
+            if need.get("occupant"):
+                covers[need["occupant"]["id"]] = {"player": cover["name"], "player_id": cover["id"], "slot": need["slot"]}
             result["lineup_notes"].append({"slot": need["slot"], "player": cover["name"], "player_id": cover["id"], "replaces": (need.get("occupant") or {}).get("name"),
                                            "trigger": need["trigger"], "health_state": cover["health_state"],
                                            "note": f"Start {cover['name']} in the {need['slot']} slot" + (f" for {need['occupant']['name']}" if need.get("occupant") else "")
@@ -714,7 +758,8 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
         position_status[position] = (status, reason)
         result["positions"][position] = _position_summary(position, status, reason, **disclosure)
 
-    if ros_available:
+    # waiver.final_week_drop.v1: rest-of-season depth moves have no later week to pay off in the league's final fantasy week.
+    if ros_available and not _is_final_week({"week": week, "final_week": result["final_week"]}):
         for position in evaluated_positions:
             intent = _depth_intent(position, active, candidate_models, used_adds, protections)
             if intent:
@@ -723,7 +768,7 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
 
     open_spots = max(0, int(roster_capacity) - len(active)) if isinstance(roster_capacity, int) and not isinstance(roster_capacity, bool) else 0
     sequence = [str(slot).upper() for slot in settings.get("starter_slot_sequence") or []]
-    drop_context = {"active": active, "protections": protections, "used_drops": set(), "added": [], "ros": ros_summary, "needs": team_need_view,
+    drop_context = {"active": active, "protections": protections, "covers": covers, "used_drops": set(), "added": [], "ros": ros_summary, "needs": team_need_view,
                     "week": week, "final_week": final_week if isinstance(final_week, int) and not isinstance(final_week, bool) else None,
                     "slot_positions": [SLOT_POSITIONS[slot] for slot in sequence if slot in SLOT_POSITIONS], "pools": _replacement_pools(candidate_models)}
     moves = []
@@ -749,6 +794,13 @@ def build_waiver_roster_decision(*, roster: Sequence[Mapping[str, Any]] | None, 
     result["replacement"] = _replacement_block(drop_context)
     result["drop_candidates"] = _drop_candidates_block(active, moves, drop_context, result["replacement"], drop_status=result["ros_value"]["drop_status"],
                                                        value_holds=result["ros_value"]["no_same_position_upgrade"])
+    result["insurance"] = _insurance_block(active, candidate_models, moves, drop_context, result["drop_candidates"], open_spots)
+    result["protect"] = [{"player_id": model["id"], "player": model["name"], "position": model["position"], "reason": protections[model["id"]]}
+                         for model in active if model["id"] in protections]
+    result["watchlist"] = _watchlist(result, models, active, moves)
+    result["kickoffs"] = {model["id"]: {"player": model["name"], "kickoff_utc": model["context"].get("kickoff_utc"),
+                                        "kickoff_display": model["context"].get("kickoff_display"), "lock_state": model["context"].get("lock_state")}
+                          for model in [*active, *candidate_models]}
 
     for position in evaluated_positions:
         if position not in result["positions"]:
@@ -785,7 +837,8 @@ def _roster_model(player, ranks_usable, this_week_data, ros, context):
     return {"id": player_id, "name": player.get("player") or player_id, "position": position, "is_starter": player.get("is_starter"),
             "lineup_index": player.get("lineup_index"), "lineup_slot": player.get("lineup_slot"), "reserve": player.get("reserve") is True,
             "taxi": player.get("taxi") is True, "health_state": health, "health_fresh": player.get("health_freshness_state") == "FRESH",
-            "week_rank": week_rank, "ros_rank": ros_rank, "ros_value": ros_value, "context": week_context(player.get("team"), **context)}
+            "health_as_of": (player.get("health_fetched_at") or player.get("injury_updated_at") or player.get("health_updated_at")
+                             or player.get("last_health_update")), "week_rank": week_rank, "ros_rank": ros_rank, "ros_value": ros_value, "context": week_context(player.get("team"), **context)}
 
 
 def _candidate_model(raw, owned, ranks_usable, this_week_data, ros, context):
@@ -1083,6 +1136,9 @@ def _post_move_safety(add, drop, context):
         loss = _coverage_loss(before, add, drop, slots)
         if loss:
             return {"state": "UNSAFE", "reason": f"Releasing {drop['name']}{timing} {loss}"}
+    if _is_final_week(context):
+        # Final fantasy week: there is no later week, so the coverage claim is this week's only (never a rest-of-season promise).
+        return {"state": "SAFE", "reason": "Every starting slot, including FLEX, can still be filled this week (the league's final fantasy week)."}
     return {"state": "SAFE", "reason": "Every starting slot, including FLEX, can still be filled this week and for the rest of the season."}
 
 
@@ -1108,6 +1164,12 @@ def _drop_view(add, member, comparison, materiality, safety, role):
                       f"{materiality['candidate_range']} do not overlap); {safety['reason'][0].lower()}{safety['reason'][1:]}"}
 
 
+def _is_final_week(context):
+    """True only in the league's verified final fantasy week (final_week from final_fantasy_week); an unknown final week is never final."""
+    final, week = (context or {}).get("final_week"), (context or {}).get("week")
+    return isinstance(final, int) and not isinstance(final, bool) and isinstance(week, int) and not isinstance(week, bool) and week == final
+
+
 def _no_drop(code, detail, material=False, materiality=None, subject=None):
     return {"drop": None, "code": code, "detail": detail, "material": material, "materiality": materiality, "subject": subject}
 
@@ -1119,6 +1181,8 @@ def _safe_drop(intent, context):
     A cross-position finding is added to the blocker only when it says something the same-position explanation does not.
     """
     add, ros = intent["add"], context["ros"]
+    if _is_final_week(context) and intent["kind"] in ("MUST_FILL", "CURRENT_WEEK_UPGRADE"):
+        return _final_week_safe_drop(intent, context)
     if ros["state"] != "AVAILABLE":
         return _no_drop("ROS_VALUE_UNAVAILABLE", f"A safe release cannot be verified because rest-of-season value is unavailable: {ros['reason']}")
     if add["ros_value"]["evidence_state"] != "RANKED":
@@ -1139,6 +1203,171 @@ def _safe_drop(intent, context):
         same["detail"] = f"{same['detail']} {cross['note']}"
     same["cross_position"] = cross["evaluation"]
     return same
+
+
+def _final_week_safe_drop(intent, context):
+    """waiver.final_week_drop.v1 release order. First the existing low-cost release (waiver.low_cost_drop.v1) of a bench player who cannot play
+    this week: in the final fantasy week he gives up nothing, so he is released before anyone who can still score. Then the same-position
+    release on this week's ranks; then the unchanged rest-of-season-gated cross-position release (only when rest-of-season value is usable).
+    Else the same-position blocker."""
+    add, ros = intent["add"], context["ros"]
+    same = _final_week_same_position_drop(intent, context)
+    if same["drop"] and same["drop"].get("cannot_play"):
+        # A same-position starter who cannot play (fresh Out/IR, or a verified bye) goes first: he scores nothing in the final week.
+        return same
+    low = _low_cost_drop(intent, context)
+    if low:
+        return {"drop": low, "code": None, "detail": None, "material": True, "same_position": {"code": same["code"], "detail": same["detail"]}}
+    if same["drop"]:
+        return same
+    if ros["state"] == "AVAILABLE" and add["ros_value"]["evidence_state"] == "RANKED":
+        cross = _cross_position_drop(intent, context)
+        if cross["drop"]:
+            return {**cross, "same_position": {"code": same["code"], "detail": same["detail"]}}
+        if cross["note"]:
+            same["detail"] = f"{same['detail']} {FINAL_WEEK_CROSS_NOTE}"
+        same["cross_position"] = cross["evaluation"]
+    return same
+
+
+def _final_week_same_position_drop(intent, context):
+    """Same-position championship-week release judged on this week's consensus only (rest of season is not consulted), else the exact blocker."""
+    add = intent["add"]
+    position, add_rank = add["position"], add["week_rank"]
+    occupant = intent.get("replaced") if intent["kind"] == "MUST_FILL" else None
+    if occupant is not None and _cannot_play_reason(occupant, context):
+        # A slot occupant who cannot play (fresh Out/IR, or a verified bye) scores nothing in the final week: no rank comparison is needed,
+        # but the hold (protection/lock/used) and post-move lineup checks still apply. Stale health never qualifies (_cannot_play_reason).
+        held = _drop_hold(occupant, context)
+        if held:
+            return _no_drop(*held)
+        safety = _post_move_safety(add, occupant, context)
+        if safety["state"] != "SAFE":
+            return _no_drop("LINEUP_COVERAGE", safety["reason"])
+        return {"drop": _final_week_cannot_play_view(add, occupant, _cannot_play_reason(occupant, context), safety), "code": None, "detail": None, "material": True}
+    blockers = []
+    # Rostered same-position starters who cannot play go before the bench (R2): the add can take his slot, or a bench player who covers him moves
+    # into it; _post_move_safety re-validates the whole post-move lineup. Stale, Questionable and Doubtful never qualify (_cannot_play_reason).
+    out_starters = sorted((member for member in context["active"] if member["is_starter"] is True and member["position"] == position
+                           and member["id"] != add["id"] and member is not occupant and _cannot_play_reason(member, context)),
+                          key=lambda member: (member["name"], member["id"]))
+    for member in out_starters:
+        held = _drop_hold(member, context)
+        if held:
+            blockers.append(held)
+            continue
+        safety = _post_move_safety(add, member, context)
+        if safety["state"] == "SAFE":
+            return {"drop": _final_week_cannot_play_view(add, member, _cannot_play_reason(member, context), safety, role="CANNOT_PLAY_STARTER", context=context),
+                    "code": None, "detail": None, "material": True}
+        blockers.append(("LINEUP_COVERAGE", safety["reason"]))
+    if not _ranked(add_rank):
+        return _no_drop("FINAL_WEEK_CANDIDATE_UNRANKED", f"{add['name']} has no fresh current-week consensus rank, so a championship-week release cannot be verified.")
+    starter_separation = intent.get("materiality") if intent["kind"] == "CURRENT_WEEK_UPGRADE" else None
+
+    def weigh(member):
+        held = _drop_hold(member, context)
+        if held:
+            blockers.append(held)
+            return None
+        rank = member["week_rank"]
+        if not _ranked(rank):
+            blockers.append(("FINAL_WEEK_ROSTER_UNRANKED", f"{member['name']} has no fresh current-week consensus rank, so he is not treated as worse than "
+                                                           f"{add['name']} this week and is kept."))
+            return None
+        if not rank["ecr"] > add_rank["ecr"]:
+            blockers.append(("FINAL_WEEK_ROSTER_AHEAD_THIS_WEEK", f"{member['name']} ranks at or ahead of {add['name']} this week ({position} ECR "
+                                                                  f"{rank['ecr']:.1f} vs {add_rank['ecr']:.1f}), so he is kept."))
+            return None
+        separation = expert_separation(add_rank, rank)
+        if separation["state"] == "UNVERIFIED":
+            blockers.append(("FINAL_WEEK_SEPARATION_UNVERIFIED", f"Expert rank ranges for {add['name']} or {member['name']} are missing this week, so how "
+                                                                 f"decisive the edge is cannot be verified and {member['name']} is not released."))
+            return None
+        return member, separation
+
+    def confidence(separation):
+        both = [separation] + ([starter_separation] if starter_separation else [])
+        return "ESTABLISHED" if all((item or {}).get("state") == "UNANIMOUS" for item in both) else "PRELIMINARY"
+
+    bench = [member for member in context["active"] if member["is_starter"] is False and member["position"] == position]
+    eligible = [item for item in (weigh(member) for member in bench) if item]
+    for member, separation in sorted(eligible, key=lambda item: (-item[0]["week_rank"]["ecr"], item[0]["name"], item[0]["id"])):
+        safety = _post_move_safety(add, member, context)
+        if safety["state"] == "SAFE":
+            return {"drop": _final_week_drop_view(add, member, separation, confidence(separation), safety, "BENCH"), "code": None, "detail": None, "material": True}
+        blockers.append(("LINEUP_COVERAGE", safety["reason"]))
+    replaced = intent.get("replaced")
+    if replaced is not None:
+        role = "SLOT_OCCUPANT" if intent["kind"] == "MUST_FILL" else "REPLACED_STARTER"
+        weighed = weigh(replaced)
+        if weighed:
+            member, separation = weighed
+            safety = _post_move_safety(add, member, context)
+            if safety["state"] == "SAFE":
+                return {"drop": _final_week_drop_view(add, member, separation, confidence(separation), safety, role), "code": None, "detail": None, "material": True}
+            blockers.append(("LINEUP_COVERAGE", safety["reason"]))
+    if not blockers:
+        return _no_drop("NO_SAME_POSITION_RELEASE", f"No {position} on your active roster can be released for {add['name']}.")
+    return _no_drop(blockers[0][0], " ".join(dict.fromkeys(detail for _, detail in blockers)))
+
+
+def _starter_lineup_change(add, member, context, safety=None):
+    """The lineup change a released starter needs (R3): the add takes a same-position slot; otherwise the bench cover the engine verified; else a
+    generic instruction only when a playable bench player at his position exists (R4); else a lineup reset, claimed only after the post-move
+    lineup check passed. A cover is never invented."""
+    slot = member.get("lineup_slot") or member["position"]
+    if add["position"] == member["position"]:
+        return f"Start {add['name']} at {slot} in place of {member['name']} after the move."
+    cover = (context.get("covers") or {}).get(member["id"])
+    if cover:
+        return f"Start {cover['player']} at {cover['slot']} after the move."
+    used = context.get("used_drops") or set()
+    playable = [model for model in context.get("active") or [] if model["is_starter"] is False and model["position"] == member["position"]
+                and model["id"] != member["id"] and model["id"] not in used and model.get("health_fresh") is True
+                and model.get("health_state") not in (*UNUSABLE_HEALTH, "DOUBTFUL") and (model.get("context") or {}).get("lock_state") == "OPEN"
+                and (model.get("context") or {}).get("bye_verified") and not (model.get("context") or {}).get("on_bye")]
+    if playable:
+        return f"Start a bench {member['position']} in his {slot} slot after the move."
+    if (safety or {}).get("state") == "SAFE":
+        return "Reset your lineup after the move so every starting slot is filled (the post-move lineup check passed with a different arrangement)."
+    return None
+
+
+def _final_week_cannot_play_view(add, member, why, safety, role="SLOT_OCCUPANT", context=None):
+    """Final-week release of a starter (the slot occupant, or another same-position starter) who cannot play this week (ESTABLISHED: he scores
+    nothing, and no later week exists)."""
+    position = member["position"]
+    stub_reason = "This is the league's final fantasy week, so rest-of-season value is not weighed."
+    stub = {"state": "NOT_APPLICABLE", "label": "FINAL FANTASY WEEK", "reason": stub_reason, "summary": stub_reason, "roster": member["name"],
+            "candidate_ecr": None, "roster_ecr": None, "candidate_range": None, "roster_range": None}
+    week_rank = member["week_rank"]
+    change = _starter_lineup_change(add, member, context or {}, safety) if role == "CANNOT_PLAY_STARTER" else None
+    return {"player_id": member["id"], "player": member["name"], "position": position, "basis": "final_week", "rule_id": FINAL_WEEK_DROP_RULE_ID,
+            **({"lineup_change": change} if change else {}),
+            "rule": FINAL_WEEK_DROP_RULE, "role": role, "confidence": "ESTABLISHED", "add_ecr": (add["week_rank"] or {}).get("ecr") if _ranked(add["week_rank"]) else None,
+            "drop_ecr": week_rank["ecr"] if _ranked(week_rank) else None, "week_separation": None, "cannot_play": why,
+            "ros_comparison": dict(stub), "materiality": dict(stub), "safety": safety, "ros_value": member["ros_value"],
+            "reason": (f"{member['name']} cannot play this week ({why}) and this is the league's final fantasy week, so releasing him for {add['name']} "
+                       f"gives up nothing; {safety['reason'][0].lower()}{safety['reason'][1:]}" + (f" {change}" if change else ""))}
+
+
+def _final_week_drop_view(add, member, separation, confidence, safety, role):
+    position = member["position"]
+    add_ecr, drop_ecr = add["week_rank"]["ecr"], member["week_rank"]["ecr"]
+    lead = {"BENCH": f"{member['name']} is your weakest releasable {position} this week",
+            "REPLACED_STARTER": f"{member['name']} leaves the lineup and ranks behind {add['name']} this week",
+            "SLOT_OCCUPANT": f"{member['name']} cannot play this week and ranks behind {add['name']} this week"}[role]
+    overlap = "do not overlap" if separation["state"] == "UNANIMOUS" else "overlap, so this release is PRELIMINARY"
+    stub_reason = "This is the league's final fantasy week, so rest-of-season value is not weighed."
+    stub = {"state": "NOT_APPLICABLE", "label": "FINAL FANTASY WEEK", "reason": stub_reason, "summary": stub_reason, "roster": member["name"],
+            "candidate_ecr": None, "roster_ecr": None, "candidate_range": None, "roster_range": None}
+    return {"player_id": member["id"], "player": member["name"], "position": position, "basis": "final_week", "rule_id": FINAL_WEEK_DROP_RULE_ID,
+            "rule": FINAL_WEEK_DROP_RULE, "role": role, "confidence": confidence, "add_ecr": add_ecr, "drop_ecr": drop_ecr, "week_separation": dict(separation),
+            "ros_comparison": dict(stub), "materiality": dict(stub), "safety": safety, "ros_value": member["ros_value"],
+            "reason": (f"{lead} ({position} ECR {drop_ecr:.1f} vs {add_ecr:.1f}; expert ranges {separation['roster_range']} vs {separation['candidate_range']} "
+                       f"{overlap}). This is the league's final fantasy week, so no later week is given up; "
+                       f"{safety['reason'][0].lower()}{safety['reason'][1:]}")}
 
 
 def _same_position_drop(intent, context):
@@ -1209,8 +1438,8 @@ def _cannot_play_reason(member, context):
     """Why a bench player has no value this week (and the label for it), or None. Questionable/Doubtful/healthy players never qualify."""
     if member["health_fresh"] and member["health_state"] in UNUSABLE_HEALTH:
         return "Out this week" if member["health_state"] == "OUT" else "On IR this week"
-    final, ctx = context.get("final_week"), member["context"]
-    if final is not None and context.get("week") == final and ctx["bye_verified"] and ctx["on_bye"]:
+    ctx = member["context"]
+    if _is_final_week(context) and ctx["bye_verified"] and ctx["on_bye"]:
         return "On a verified bye in the league's final fantasy week"
     return None
 
@@ -1226,11 +1455,13 @@ def _low_cost_drop(intent, context):
     if needs.get("state") != "AVAILABLE":
         return None
     add = intent["add"]
-    final_week = context.get("final_week") is not None and context.get("week") == context.get("final_week")
+    final_week = _is_final_week(context)
     excluded = [model["id"] for model in context["added"]] + [add["id"]]
     options = []
     for member in context["active"]:
-        if member["is_starter"] is not False or member["id"] == add["id"]:
+        # Final week (R2): a cross-position starter who cannot play is also a candidate (same-position ones go through the final-week drop first).
+        starter_ok = final_week and member["is_starter"] is True and member["position"] != add["position"]
+        if (member["is_starter"] is not False and not starter_ok) or member["id"] == add["id"]:
             continue
         why = _cannot_play_reason(member, context)
         if why is None or _drop_hold(member, context) is not None:
@@ -1246,7 +1477,7 @@ def _low_cost_drop(intent, context):
         if replacement["state"] != "STRONG" and not final_week:
             continue
         options.append((member, why, count, target, replacement))
-    options.sort(key=lambda item: (item[0]["position"] != add["position"], -(item[2] - item[3]),
+    options.sort(key=lambda item: (item[0]["position"] != add["position"], item[0]["is_starter"] is not True, -(item[2] - item[3]),
                                    (0, -item[0]["ros_value"]["ros_ecr"]) if item[0]["ros_value"].get("evidence_state") == "RANKED" else (1, 0.0),
                                    item[0]["name"], item[0]["id"]))
     for member, why, count, target, replacement in options:
@@ -1273,12 +1504,17 @@ def _low_cost_view(add, member, why, count, target, safety, context, replacement
     after = count - (1 if cross else 0)
     strong = (replacement or {}).get("state") == "STRONG"
     replace_text = f" {replacement['label']}: {replacement['reason']}" if strong else (
-        " This is the league's final fantasy week, so no later week is given up." if final is not None and week == final else "")
+        " This is the league's final fantasy week, so no later week is given up." if _is_final_week(context) else "")
     reason = (f"{why}; {position} depth stays at {after} of {target} after the release.{later}{replace_text} {safety['reason']}"
               + (" Ranks are not compared across positions." if cross else ""))
-    return {"player_id": member["id"], "player": member["name"], "position": position, "basis": "low_week_cost", "role": "LOW_COST_BENCH",
+    starter = member["is_starter"] is True  # final week only (R2): a starter who cannot play; bench releases keep LOW_COST_BENCH
+    change = _starter_lineup_change(add, member, context, safety) if starter else None
+    if change:
+        reason = f"{reason} {change}"
+    return {**({"lineup_change": change} if change else {}),"player_id": member["id"], "player": member["name"], "position": position, "basis": "low_week_cost",
+            "role": "CANNOT_PLAY_STARTER" if starter else "LOW_COST_BENCH",
             "add_ecr": None, "drop_ecr": value.get("ros_ecr") if ranked else None, "ros_comparison": dict(stub), "materiality": dict(stub),
-            "safety": safety, "ros_value": value, "cannot_play": why, "rule_id": LOW_COST_DROP_RULE_ID, "rule": LOW_COST_DROP_RULE,
+            "safety": safety, "ros_value": value, "cannot_play": why, "rule_id": LOW_COST_DROP_RULE_ID, "rule": LOW_COST_DROP_RULE + (LOW_COST_STARTER_RULE if starter else ""),
             "surplus": {"position": position, "count": count, "count_after": after, "depth_target": target}, "cross_position_release": cross,
             "replacement": dict(replacement) if replacement else None,
             "reason": reason}
@@ -1484,7 +1720,17 @@ def _horizon_views(intent, move, context, outcome=None):
     materiality = None
     cross = bool(drop) and drop.get("basis") == "cross_position"
     low = bool(drop) and drop.get("basis") == "low_week_cost"
-    if ros["state"] != "AVAILABLE":
+    final = bool(drop) and drop.get("basis") == "final_week"
+    # R2: in the final week a move without a this-week release (MONITOR, open-spot ADD) argues this week only; no later week is protected.
+    final_only = _is_final_week(context) and not final and not cross and not low
+    # R3: a final-week low-cost release (bench or cannot-play starter) also gives up no later week, so its REST OF SEASON row is the final-week line.
+    low_final = low and _is_final_week(context)
+    if final:
+        # waiver.final_week_drop.v1: no later fantasy week exists, so no rest-of-season comparison is made or shown as a reason.
+        rest = {**drop["ros_comparison"], "roster": drop["player"], "text": drop["ros_comparison"]["reason"], "final_week": True}
+    elif final_only or low_final:
+        rest = {"state": "NOT_APPLICABLE", "label": "FINAL FANTASY WEEK", "roster": None, "text": FINAL_WEEK_REST_TEXT, "final_week": True}
+    elif ros["state"] != "AVAILABLE":
         rest = {"state": ros["state"], "text": ros["reason"]}
     elif cross:
         # A cross-position release keeps the displaced player; the rest-of-season comparison stays at the candidate's own position.
@@ -1511,7 +1757,14 @@ def _horizon_views(intent, move, context, outcome=None):
         replacement = replacement_context(subject["ros_value"], subject["name"], context["pools"].get(subject["ros_value"]["position"]),
                                           exclude_ids=[model["id"] for model in context["added"]])
     clear = (materiality or {}).get("state") == "CLEAR_EDGE"
-    if cross:
+    if final:
+        combination = "FINAL_WEEK"
+        lead = (f"Fills a required {intent.get('slot') or add['position']} slot in the championship week" if kind == "MUST_FILL"
+                else f"Championship-week upgrade over {target['name']}")
+        impact = f"{lead}; {drop['player']} ({drop['position']}) is released; no later fantasy week exists, so rest-of-season value is not weighed"
+    elif final_only:
+        combination, impact = "FINAL_WEEK", _final_week_impact(intent, move, target)
+    elif cross:
         combination = "CROSS_POSITION_RELEASE"
         released = f"{drop['player']} ({drop['position']}), surplus depth with strong waiver replacement, is released"
         if kind == "MUST_FILL":
@@ -1560,6 +1813,27 @@ def _horizon_views(intent, move, context, outcome=None):
     else:
         combination, impact = "D_CURRENT_WEEK_ONLY", "Current-week upgrade; rest-of-season value is not verified, so no longer-term conclusion is drawn"
     return current, rest, materiality, replacement, combination, impact
+
+
+def _final_week_impact(intent, move, target):
+    """Final-week IMPACT for a move without a this-week release: this week's reasoning and the real blocker; rest of season is never argued."""
+    add, kind = intent.get("add"), intent["kind"]
+    if kind == "MUST_FILL":
+        lead = f"Fills a required {intent.get('slot') or (add or {}).get('position')} slot in the championship week"
+    elif kind == "CURRENT_WEEK_UPGRADE" and add and target and _ranked(add["week_rank"]) and _ranked(target["week_rank"]):
+        lead = (f"Championship-week upgrade over {target['name']} ({add['position']} ECR {add['week_rank']['ecr']:.1f} vs "
+                f"{target['week_rank']['ecr']:.1f} this week)")
+    else:
+        lead = "Final fantasy week: judged on this week's consensus only"
+    if move.get("decision") == "ADD":
+        tail = "an open roster spot means nobody is released"
+    elif move.get("decision") == "MONITOR" and move.get("drop_blocker"):
+        tail = f"not executable yet: {FINAL_WEEK_BLOCKER_TEXT.get(move['drop_blocker'], 'no safe release is verified this week')}"
+    elif move.get("decision") == "MONITOR":
+        tail = f"not executable yet: {str(move.get('reason') or 'no supported add exists').rstrip('.').lower()}"
+    else:
+        tail = "judged on this week only"
+    return f"{lead}; {tail}; no later fantasy week exists, so rest-of-season value is not weighed"
 
 
 def _fallback_views(fallbacks, subject, ros_available, intent=None, context=None, open_spots=0):
@@ -1669,9 +1943,20 @@ def _resolve(intent, context, open_spots):
     elif outcome["drop"]:
         cross = outcome["drop"].get("basis") == "cross_position"
         low = outcome["drop"].get("basis") == "low_week_cost"
+        final = outcome["drop"].get("basis") == "final_week"
         move.update(decision="ADD_DROP", drop=outcome["drop"], drop_state="VERIFIED",
-                    state_label=MOVE_STATE_LABELS["ADD_DROP_CROSS" if cross else "ADD_DROP_LOW_COST" if low else "ADD_DROP"],
+                    state_label=MOVE_STATE_LABELS["ADD_DROP_CROSS" if cross else "ADD_DROP_LOW_COST" if low else "ADD_DROP_FINAL_WEEK" if final else "ADD_DROP"],
                     drop_safety={"state": "SUPPORTED", "reason": outcome["drop"]["reason"]})
+        if final:
+            move["confidence"] = outcome["drop"]["confidence"]
+            move["disclosures"].append("Championship-week release (waiver.final_week_drop.v1): judged on this week's consensus only; no later fantasy week exists.")
+            if move["confidence"] == "PRELIMINARY":
+                move["disclosures"].append("PRELIMINARY: expert ranges overlap; the release is supported by consensus order, not by unanimous expert separation.")
+        if low and _is_final_week(context) and intent["kind"] == "CURRENT_WEEK_UPGRADE":
+            # waiver.final_week_drop.v1: a final-week low-cost release carries the same confidence label as the week-rank release.
+            move["confidence"] = "ESTABLISHED" if (intent.get("materiality") or {}).get("state") == "UNANIMOUS" else "PRELIMINARY"
+            if move["confidence"] == "PRELIMINARY":
+                move["disclosures"].append("PRELIMINARY: expert ranges for the add and the replaced starter overlap this week.")
         if low:
             move["disclosures"].append(f"Low-cost release: {outcome['drop']['player']} cannot play this week, so no rest-of-season edge is required to "
                                        "release him; his position stays at its depth target and every starting slot stays fillable."
@@ -1682,6 +1967,9 @@ def _resolve(intent, context, open_spots):
             move["disclosures"].append("Cross-position release: positional ranks are never compared across positions; this release rests on the released "
                                        "player's positional surplus, his waiver replacement depth, and the post-move lineup check."
                                        + (f" No same-position release was verified: {same['detail']}" if same.get("detail") else ""))
+            if _is_final_week(context):
+                move["disclosures"].append("Final fantasy week: this cross-position release is still gated on rest-of-season evidence (the "
+                                           "pre-existing rule); no this-week cross-position release rule exists yet.")
     else:
         code = outcome["code"]
         label = code if code in ("ROS_VALUE_UNAVAILABLE", *MATERIALITY_BLOCKERS) else "NO_SAFE_DROP"
@@ -1743,9 +2031,23 @@ def _drop_status(model, move, context, candidates, value_holds=None):
     if model["id"] in context["protections"]:
         return {"state": "PROTECTED", "reason": context["protections"][model["id"]]}
     if model["is_starter"] is True:
+        if _is_final_week(context):
+            why = _cannot_play_reason(model, context)
+            if why:
+                target = ((((context.get("needs") or {}).get("positions") or {}).get(model["position"]) or {}).get("depth_target"))
+                depth = (f" Releasing him for a player at another position would also take {model['position']} depth below its target of {target}."
+                         if isinstance(target, int) and not isinstance(target, bool) and _position_count(model["position"], context) - 1 < target else "")
+                return {"state": "UNVERIFIED", "reason": f"Cannot play this week ({why}): in the league's final fantasy week he gives up nothing, but no "
+                                                         f"supported add that keeps every starting slot filled was verified to release him.{depth}"}
+            week = model["week_rank"]
+            rank = f" ({model['position']} ECR {week['ecr']:.1f} this week)" if _ranked(week) else ""
+            return {"state": "PROTECTED", "reason": f"This-week starter{rank}: in the league's final fantasy week he is released only for a same-position "
+                                                    "player ranked ahead of him this week, or if he cannot play."}
         return {"state": "PROTECTED", "reason": "Current starter: released only for a same-position player who is stronger this week and clearly ahead for the rest of the season."}
     if model["context"]["lock_state"] not in DROPPABLE_LOCK_STATES:
         return {"state": "UNVERIFIED", "reason": "His game lock state could not be verified, so a release cannot be checked."}
+    if _is_final_week(context):
+        return _final_week_drop_status(model, context, candidates, value_hold)
     if context["ros"]["state"] != "AVAILABLE":
         return {"state": "UNVERIFIED", "reason": f"Rest-of-season value is unavailable: {context['ros']['reason']}"}
     value, position = model["ros_value"], model["position"]
@@ -1783,6 +2085,55 @@ def _drop_status(model, move, context, candidates, value_holds=None):
                           f"vs his {value['ros_ecr']:.1f}), but none is clearly ahead: their expert ranges overlap his, so releasing him would not be a meaningful upgrade.")
     return {"state": "UNVERIFIED", "reason": f"Available {position} players rank ahead of him (best: {best['name']}), but expert ranges are unavailable, "
                                              "so consensus separation cannot be verified."}
+
+
+def _final_week_drop_status(model, context, candidates, value_hold):
+    """waiver.final_week_drop.v1 drop status for a bench player: judged on this week's consensus only (no later fantasy week exists).
+    A player who cannot play is releasable when the lineup stays covered; an unranked player is kept; a ranked player is releasable only
+    when an available, addable same-position player ranks ahead of him this week with non-overlapping expert ranges."""
+    position, week = model["position"], model["week_rank"]
+    why = _cannot_play_reason(model, context)
+    if why:
+        safety = _post_move_safety(None, model, context)
+        if safety["state"] == "SAFE":
+            return {"state": "SAFE", "reason": f"Releasable: {why[0].lower()}{why[1:]} in the league's final fantasy week, so releasing him gives up nothing "
+                                               "and the lineup stays covered; no current move uses this release."}
+        return {"state": "PROTECTED", "reason": safety["reason"]}
+    if not _ranked(week):
+        return value_hold("This-week depth option: he has no fresh current-week consensus rank, so he is not treated as worse and is kept.")
+    label = f"{position} ECR {week['ecr']:.1f} this week"
+    better = sorted((candidate for candidate in candidates if candidate["position"] == position and candidate["depth_addable"]
+                     and not (candidate["context"]["bye_verified"] and candidate["context"]["on_bye"])
+                     and _ranked(candidate["week_rank"]) and candidate["week_rank"]["ecr"] < week["ecr"]),
+                    key=lambda candidate: (candidate["week_rank"]["ecr"], candidate["name"], candidate["id"]))
+    added = {candidate["id"] for candidate in context["added"]}
+    open_better = [candidate for candidate in better if candidate["id"] not in added]
+    if not better:
+        return value_hold(f"This-week depth option ({label}): no available {position} ranks ahead of him this week.")
+    if not open_better:
+        names = ", ".join(candidate["name"] for candidate in better)
+        return value_hold(f"This-week depth option ({label}): the only available {position} ranked ahead of him this week ({names}) "
+                          f"{'is' if len(better) == 1 else 'are'} already a recommended add.")
+    first_loss, split = None, False
+    for replacement in open_better:
+        separation = expert_separation(replacement["week_rank"], week)
+        if separation["state"] != "UNANIMOUS":
+            split = split or separation["state"] == "SPLIT"
+            continue
+        safety = _post_move_safety(replacement, model, context)
+        if safety["state"] == "SAFE":
+            return {"state": "SAFE", "reason": f"Releasable: available {replacement['name']} ranks ahead of him this week ({position} ECR "
+                                               f"{replacement['week_rank']['ecr']:.1f} vs {week['ecr']:.1f}; expert ranges {separation['candidate_range']} vs "
+                                               f"{separation['roster_range']} do not overlap) and the lineup stays covered; no current move uses this release."}
+        first_loss = first_loss or safety["reason"]
+    if first_loss:
+        return {"state": "PROTECTED", "reason": first_loss}
+    best = open_better[0]
+    if split:
+        return value_hold(f"This-week depth option ({label}): available {position} players rank ahead of him this week (best: {best['name']}, "
+                          f"{position} ECR {best['week_rank']['ecr']:.1f}), but their expert ranges overlap his, so releasing him is not a clear upgrade.")
+    return {"state": "UNVERIFIED", "reason": f"Available {position} players rank ahead of him this week (best: {best['name']}), but expert ranges are "
+                                             "unavailable, so the separation cannot be verified."}
 
 
 def _ros_value_block(models, candidate_models, moves, context):
@@ -1833,6 +2184,37 @@ DROP_CANDIDATES_RULE = ("Bench players ordered from most to least expendable by 
                         "a fresh rest-of-season rank, who are not treated as worse. Each entry is an alternative, not a cumulative plan.")
 
 
+DROP_CANDIDATES_FINAL_WEEK_RULE = ("League's final fantasy week: bench players are ordered by this week's evidence only, never by rest of season: verified "
+                                   "drops of priority moves first; then releasable players (position stays at its depth target and the lineup stays "
+                                   "covered) who cannot play this week, then the worst this-week consensus rank; players without a fresh this-week rank "
+                                   "are kept. Each entry is an alternative, not a cumulative plan.")
+
+
+def _final_week_candidate_entry(model, count, target, context, drop_status, value_holds):
+    """One final-week drop-candidate entry judged on this week only (waiver.final_week_drop.v1)."""
+    position, week = model["position"], model["week_rank"]
+    why = _cannot_play_reason(model, context)
+    ranked = _ranked(week)
+    depth_ok = isinstance(target, int) and count - 1 >= target
+    safety = _post_move_safety(None, model, context)
+    reasons = [(f"{position}: {count} rostered against a supported depth target of {target}" + (" (surplus)" if isinstance(target, int) and count > target else "")
+                + ("; releasing him keeps the target." if depth_ok else f"; releasing him would leave {count - 1}, below the target."))]
+    if why:
+        reasons.append(f"{why}: in the league's final fantasy week he gives up nothing.")
+    elif ranked:
+        reasons.append(f"{position} ECR {week['ecr']:.1f} this week; in the final fantasy week releases are ordered by this week's consensus only.")
+    else:
+        reasons.append("No fresh current-week consensus rank, so he is not treated as worse and is kept.")
+    if safety["state"] != "SAFE":
+        reasons.append(safety["reason"])
+    status = drop_status.get(model["id"]) or {}
+    hard_hold = status.get("state") == "PROTECTED" and model["id"] not in value_holds
+    if hard_hold and status.get("reason") and status["reason"] not in reasons:
+        reasons.append(status["reason"])
+    releasable = depth_ok and safety["state"] == "SAFE" and not hard_hold and bool(why or ranked)
+    return {"state": "RELEASABLE" if releasable else "KEEP", "reasons": reasons, "cannot_play": why}
+
+
 def _drop_candidates_block(active, moves, context, replacement, drop_status=None, value_holds=()):
     """waiver.drop_candidates.v1: the bottom of the roster, from most to least expendable, with the evidence for each player.
 
@@ -1843,6 +2225,7 @@ def _drop_candidates_block(active, moves, context, replacement, drop_status=None
     positions = needs.get("positions") or {}
     verified = {move["drop"]["player_id"]: move for move in moves if move.get("drop")}
     independent = {**context, "used_drops": set()}
+    final_week = _is_final_week(context)
     bench = [model for model in active if model["is_starter"] is False]
     weakest = {}
     for model in bench:
@@ -1868,6 +2251,8 @@ def _drop_candidates_block(active, moves, context, replacement, drop_status=None
             entry.update(state="VERIFIED_DROP", priority=move.get("priority"), reasons=[f"Verified drop for ADD {move['add']['player']}: {move['drop']['reason']}"])
         elif held:
             entry.update(state="KEEP", reasons=[held[1]])
+        elif final_week and needs.get("state") == "AVAILABLE":
+            entry.update(_final_week_candidate_entry(model, count, target, independent, drop_status, value_holds))
         elif context["ros"]["state"] != "AVAILABLE" or value.get("evidence_state") != "RANKED" or needs.get("state") != "AVAILABLE":
             why = (f"no fresh rest-of-season rank ({str(value.get('evidence_state') or 'unavailable').replace('_', ' ').lower()})"
                    if context["ros"]["state"] == "AVAILABLE" and value.get("evidence_state") != "RANKED" else
@@ -1892,6 +2277,15 @@ def _drop_candidates_block(active, moves, context, replacement, drop_status=None
             entry.update(state="RELEASABLE" if depth_ok and replaceable and safety["state"] == "SAFE" and not hard_hold else "KEEP", reasons=reasons)
         entry["label"] = DROP_CANDIDATE_LABELS[entry["state"]]
         entries.append(entry)
+    if final_week:
+        # waiver.final_week_drop.v1: players who cannot play first, then the worst this-week consensus rank; rest of season is not consulted.
+        entries.sort(key=lambda entry: (DROP_CANDIDATE_ORDER[entry["state"]], entry["priority"] or 0, 0 if entry.get("cannot_play") else 1,
+                                        -(entry["week_ecr"] if entry["week_ecr"] is not None else -1),
+                                        POSITIONS.index(entry["position"]) if entry["position"] in POSITIONS else 9, entry["player"], entry["player_id"]))
+        for rank, entry in enumerate(entries, 1):
+            entry["order"] = rank
+        return {"contract_id": DROP_CANDIDATES_CONTRACT_ID, "state": "AVAILABLE" if needs.get("state") == "AVAILABLE" else "PARTIAL",
+                "rule": DROP_CANDIDATES_FINAL_WEEK_RULE, "players": entries}
     entries.sort(key=lambda entry: (DROP_CANDIDATE_ORDER[entry["state"]], entry["priority"] or 0, -(entry["clearly_ahead_count"] or 0),
                                     -(entry["comparable_count"] or 0), -((entry["count"] - 1 - entry["depth_target"]) if isinstance(entry["depth_target"], int) else -99),
                                     POSITIONS.index(entry["position"]) if entry["position"] in POSITIONS else 9, entry["player"], entry["player_id"]))
@@ -1899,6 +2293,254 @@ def _drop_candidates_block(active, moves, context, replacement, drop_status=None
         entry["order"] = rank
     return {"contract_id": DROP_CANDIDATES_CONTRACT_ID, "state": "AVAILABLE" if context["ros"]["state"] == "AVAILABLE" and needs.get("state") == "AVAILABLE" else "PARTIAL",
             "rule": DROP_CANDIDATES_RULE, "players": entries}
+
+
+def _kickoff_time(context):
+    try:
+        return datetime.fromisoformat(str(context.get("kickoff_utc")).replace("Z", "+00:00")) if context.get("kickoff_utc") else None
+    except ValueError:
+        return None
+
+
+def _insurance_later_cost(member, context):
+    """What releasing one player gives up after this week (reuses the low-cost release horizon; never a projection)."""
+    week, final = context.get("week"), context.get("final_week")
+    value = member["ros_value"]
+    ranked = value.get("evidence_state") == "RANKED"
+    if _is_final_week(context):
+        return "no later week is given up (final fantasy week)"
+    if isinstance(final, int) and isinstance(week, int) and week < final:
+        weeks = f"Week {final}" if final == week + 1 else f"Weeks {week + 1}–{final}"
+        return f"gives up {weeks} availability" + (f" ({member['position']} ROS ECR {value['ros_ecr']:.1f})" if ranked else "")
+    return "later-week value is given up (final fantasy week not verified)"
+
+
+def _insurance_item(position, active, candidate_models, context, drop_candidates, open_spots):
+    needs = context.get("needs") or {}
+    item = {"position": position, "state": "UNAVAILABLE", "label": None, "reason": None, "starter": None, "candidates": [], "options": [],
+            "options_label": "alternatives — choose one, not cumulative", "trigger": None, "count": None, "required_starters": None, "depth_target": None,
+            "confidence": "PRELIMINARY", "urgency": "OPTIONAL", "material": False, "disclosures": []}
+    if needs.get("state") != "AVAILABLE":
+        return {**item, "reason": needs.get("reason") or "Team needs are unavailable, so depth insurance is not evaluated."}
+    need = (needs.get("positions") or {}).get(position) or {}
+    required, target = need.get("required_starters"), need.get("depth_target")
+    count = _position_count(position, context)
+    item.update(count=count, required_starters=required, depth_target=target)
+    if not all(isinstance(value, int) and not isinstance(value, bool) for value in (required, target)) or required <= 0:
+        return {**item, "state": "NOT_APPLICABLE", "reason": f"This league has no required {position} starter with a verified depth target."}
+    if count != required or count >= target:
+        return {**item, "state": "NOT_APPLICABLE", "reason": f"{count} {position} rostered against {required} required starter(s) and a depth target of {target}; no insurance gap."}
+    starters = sorted((model for model in active if model["position"] == position and model["is_starter"] is True and model["id"] not in context["used_drops"]),
+                      key=lambda model: (model["lineup_index"] if isinstance(model["lineup_index"], int) else 99, model["name"]))
+    added_starter = None
+    if not starters:
+        # A Priority Move that swapped the starter: the added player is the starter after the moves (his own game context is used).
+        added_starter = next((model for model in context["added"] if model["position"] == position), None)
+        if added_starter is None:
+            return {**item, "state": "NOT_APPLICABLE", "reason": f"No {position} is starting; the must-fill check owns an empty starting slot."}
+        starters = [added_starter]
+    starter = starters[0]
+    starter_ctx = starter["context"]
+    health_fresh = starter.get("health_fresh", True) if added_starter is None else True
+    item["starter"] = {"player_id": starter["id"], "player": starter["name"], "health_state": starter["health_state"], "kickoff_display": starter_ctx.get("kickoff_display"),
+                       "kickoff_utc": starter_ctx.get("kickoff_utc"), "lock_state": starter_ctx.get("lock_state"), "health_as_of": starter.get("health_as_of"),
+                       "added_by_priority_move": added_starter is not None}
+    item["health_as_of_text"] = (f"Sleeper health status as of {_as_of_text(starter.get('health_as_of'))} (retrieval time, not report time); "
+                                 "an injury during his game is not covered by this check.") if starter.get("health_as_of") else (
+                                 "Sleeper health retrieval time is not recorded; an injury during his game is not covered by this check.")
+    if added_starter is not None:
+        item["disclosures"].append(f"{starter['name']} becomes the {position} starter through a Priority Move; insurance is judged after that move.")
+    if starter_ctx.get("lock_state") == "LOCKED":
+        return _insurance_after_lock(item, position, starter, candidate_models, context)
+    if health_fresh and starter["health_state"] in UNUSABLE_HEALTH:
+        return {**item, "state": "NOT_APPLICABLE", "reason": f"{starter['name']} cannot play this week; the must-fill check handles the empty slot."}
+    at_risk = health_fresh and starter["health_state"] in HEALTH_RISK_STATES
+    item["label"] = f"INSURANCE — STARTER AT RISK ({str(starter['health_state']).title()})" if at_risk else "CONDITIONAL INSURANCE"
+    if not health_fresh:
+        item["disclosures"].append(f"{starter['name']}'s health status is not fresh, so his risk is not verified.")
+    added = {model["id"] for model in context["added"]}
+    pool = [model for model in candidate_models if model["position"] == position and model["current_week_actionable"] and model["id"] not in added]
+    if not pool:
+        return {**item, "state": "NO_CANDIDATE", "reason": f"No healthy, verified, unlocked {position} who plays this week is available."}
+    starter_kick = _kickoff_time(starter_ctx)
+
+    def kickoff_group(model):
+        kick = _kickoff_time(model["context"])
+        if kick is None or starter_kick is None:
+            return 2, "KICKOFF_ORDER_UNVERIFIED", "kickoff order NOT VERIFIED — CHECK SLEEPER"
+        if kick > starter_kick:
+            return 0, "LATE_SWAP_COVER", "late-swap cover"
+        if kick == starter_kick:
+            return 1, "EARLY_KICKOFF", f"same kickoff as {starter['name']}: covers only news known before kickoff ({model['context'].get('kickoff_display')})"
+        return 1, "EARLY_KICKOFF", f"covers only news known before his kickoff ({model['context'].get('kickoff_display')})"
+
+    ranked = sorted((model for model in pool if _ranked(model["week_rank"])), key=lambda model: (model["week_rank"]["ecr"], model["name"], model["id"]))
+    unranked = sorted((model for model in pool if not _ranked(model["week_rank"])),
+                      key=lambda model: ((0, model["ros_value"]["ros_ecr"]) if model["ros_value"].get("evidence_state") == "RANKED" else (1, 0.0), model["name"], model["id"]))
+    if ranked:
+        # Close ranks (expert ranges overlapping the leader's) prefer a later kickoff; everyone else stays in consensus order.
+        leader = ranked[0]
+        close = [model for model in ranked if model is leader or expert_separation(leader["week_rank"], model["week_rank"])["state"] == "SPLIT"]
+        close.sort(key=lambda model: (kickoff_group(model)[0], model["week_rank"]["ecr"], model["name"], model["id"]))
+        ranked = close + [model for model in ranked if model not in close]
+    else:
+        item["disclosures"].append(f"No available {position} has a current-week consensus rank; candidates are listed by rest-of-season consensus (PRELIMINARY).")
+    ordered = (ranked + unranked)[:3]
+    for model in ordered:
+        _, kick_state, kick_text = kickoff_group(model)
+        rank = model["week_rank"]
+        item["candidates"].append({**_player_view(model, include_ros=True), "kickoff_utc": model["context"].get("kickoff_utc"), "kickoff_state": kick_state,
+                                   "kickoff_text": kick_text, "week_ecr": rank["ecr"] if _ranked(rank) else None})
+    first = ordered[0]
+    starter_kickoff = starter_ctx.get("kickoff_display") or "kickoff NOT VERIFIED — CHECK SLEEPER"
+    others = [model["name"] for model in ordered[1:]]
+    item["trigger"] = (f"ONLY IF {starter['name']} is ruled out before {starter_kickoff}: add {first['name']}"
+                       + (f" (or {' or '.join(others)})" if others else "") + f". If {starter['name']} is active: no move.")
+    week, final = context.get("week"), context.get("final_week")
+    if not _is_final_week(context) and isinstance(week, int) and isinstance(final, int) and week < final:
+        item["trigger"] += f" This is Week {week} cover only; the Week {week + 1} {position} decision is made with Week {week + 1} ranks."
+    if open_spots > 0:
+        return {**item, "state": "AVAILABLE_OPEN_SPOT", "reason": "An active roster spot is open, so nobody is released."}
+    by_id = {model["id"]: model for model in active}
+    used = set(context["used_drops"])
+    first_safe = None
+    for entry in (drop_candidates or {}).get("players") or []:
+        member = by_id.get(entry.get("player_id"))
+        if entry.get("state") != "RELEASABLE" or member is None or member["id"] in used:
+            continue
+        safety = _post_move_safety(first, member, context)
+        before = _position_count(member["position"], context)
+        after = before - 1 + (1 if member["position"] == position else 0)
+        out = _cannot_play_reason(member, context)
+        option = {"player_id": member["id"], "player": member["name"], "position": member["position"], "order": entry.get("order"),
+                  "depth_before": before, "depth_after": after, "depth_target": entry.get("depth_target"), "cannot_play": out,
+                  "later_cost": _insurance_later_cost(member, context), "safety": {"state": safety["state"], "reason": safety["reason"]}, "first_in_order": False}
+        consequence = [f"{member['position']} depth {before} → {after} (target {entry.get('depth_target')})"]
+        if out:
+            consequence.append(out)
+        consequence.append(option["later_cost"])
+        consequence.append("lineup stays covered" if safety["state"] == "SAFE" else f"lineup check fails: {safety['reason']}")
+        option["consequence"] = "; ".join(consequence)
+        if safety["state"] == "SAFE" and first_safe is None:
+            first_safe = option
+            option["first_in_order"] = True
+        item["options"].append(option)
+    if first_safe is None:
+        return {**item, "state": "CANDIDATE_NO_RELEASE",
+                "reason": "No verified release available: no engine-releasable player keeps the lineup covered, so insurance would need a release the engine does not verify."}
+    return {**item, "state": "AVAILABLE_WITH_RELEASE", "reason": "Release only from the engine's releasable players, in its drop order; choose one, not cumulative."}
+
+
+def _rank_validity(summary, week):
+    """When this week's consensus ranks stop being fresh (upstream scrape date + the age limit; never renewed by re-downloading), or an
+    explicit INSUFFICIENT line when they are not usable. Display only."""
+    label = f"Week {week}" if isinstance(week, int) else "This week's"
+    expires = None
+    try:
+        if summary.get("source_date") and isinstance(summary.get("max_age_seconds"), (int, float)):
+            published = datetime.fromisoformat(str(summary["source_date"]).replace("Z", "+00:00"))
+            published = published.replace(tzinfo=timezone.utc) if published.tzinfo is None else published
+            expires = published + timedelta(seconds=summary["max_age_seconds"])
+    except ValueError:
+        expires = None
+    if summary.get("state") == "AVAILABLE" and expires is not None:
+        display = kickoff_display(expires)
+        return {"state": "AVAILABLE", "expires_utc": expires.astimezone(timezone.utc).isoformat(), "expires_display": display,
+                "text": f"{label} ranks valid until {display} (source date {summary.get('source_date')}); rank-based moves need fresh ranks, so act before then "
+                        "or after a newer publication."}
+    return {"state": "INSUFFICIENT", "expires_utc": None, "expires_display": None,
+            "text": f"INSUFFICIENT: {label} consensus ranks are not usable ({summary.get('reason') or 'no reason recorded'}), so no rank-based move or "
+                    "insurance order is supported."}
+
+
+def _watchlist(result, models, active, moves):
+    """One protect/monitor source for the Waiver Plan rows and the playoff view (restated from the decision; no new judgement).
+
+    protect: bench players whose drop status is PROTECTED and whom no move or releasable entry frees: same-position value holds first,
+    then rule protections (coverage, health risk, IR/taxi), then locked bench players. locked: every active player whose game has kicked
+    off (his roster spot cannot change). monitor: monitored Priority Moves, health watch, depth notes, the insurance trigger, and (before
+    the final week) players who are Out this week, whose next-week status matters."""
+    statuses = (result.get("ros_value") or {}).get("drop_status") or {}
+    value_holds = set((result.get("ros_value") or {}).get("no_same_position_upgrade") or ())
+    freed = {entry["player_id"] for entry in (result.get("drop_candidates") or {}).get("players") or [] if entry.get("state") in ("VERIFIED_DROP", "RELEASABLE")}
+    freed |= {move["drop"]["player_id"] for move in moves if move.get("drop")}
+    groups = {"VALUE": [], "RULE": [], "LOCKED": []}
+    for model in models:
+        status = statuses.get(model["id"]) or {}
+        if model["is_starter"] is not False or status.get("state") != "PROTECTED" or model["id"] in freed:
+            continue
+        kind = ("LOCKED" if model["context"].get("lock_state") == "LOCKED" else "VALUE" if model["id"] in value_holds else "RULE")
+        groups[kind].append({"player_id": model["id"], "player": model["name"], "position": model["position"], "reason": status.get("reason"), "kind": kind})
+    locked = [{"player_id": model["id"], "player": model["name"], "position": model["position"], "is_starter": model["is_starter"]}
+              for model in active if model["context"].get("lock_state") == "LOCKED"]
+    monitor = []
+    for move in moves:
+        if move.get("decision") == "MONITOR":
+            monitor.append({"position": move["position"], "player": (move.get("add") or {}).get("player"), "kind": "MONITOR_MOVE",
+                            "text": f"{(move.get('add') or {}).get('player') or move['position']} ({move['position']}) — {move.get('state_label')}"})
+    for watch in result.get("health_watch") or []:
+        monitor.append({"position": watch.get("position"), "player": watch.get("player"), "kind": "HEALTH_WATCH",
+                        "text": f"{watch.get('player')} ({watch.get('position')}, {str(watch.get('health_state') or '').title()}) — health watch"})
+    for note in result.get("depth_notes") or []:
+        monitor.append({"position": note.get("position"), "player": (note.get("add") or {}).get("player"), "kind": "DEPTH_NOTE",
+                        "text": f"{(note.get('add') or {}).get('player')} ({note.get('position')}) — {note.get('label')}"})
+    for item in (result.get("insurance") or {}).get("items") or []:
+        starter = item.get("starter") or {}
+        if item.get("state") in INSURANCE_AVAILABLE_STATES:
+            when = starter.get("kickoff_display") if starter.get("kickoff_utc") else KICKOFF_UNVERIFIED_TEXT
+            monitor.append({"position": item["position"], "player": starter.get("player"), "kind": "INSURANCE_TRIGGER",
+                            "text": f"{starter.get('player')} ({item['position']}) — status before {when} (insurance trigger)"})
+        elif item.get("state") == "NEXT_WEEK_INFO":
+            monitor.append({"position": item["position"], "player": starter.get("player"), "kind": "INSURANCE_TRIGGER",
+                            "text": f"{starter.get('player')} ({item['position']}) — status after his game (next-week {item['position']} line, informational)"})
+    week = result.get("week")
+    if not _is_final_week(result) and isinstance(week, int):
+        for model in active:
+            if model["health_fresh"] and model["health_state"] in UNUSABLE_HEALTH:
+                monitor.append({"position": model["position"], "player": model["name"], "kind": "OUT_NEXT_WEEK",
+                                "text": f"{model['name']} ({model['position']}, {'Out' if model['health_state'] == 'OUT' else 'IR'}) — Week {week + 1} status"})
+    return {"protect": groups["VALUE"] + groups["RULE"] + groups["LOCKED"], "locked": locked, "monitor": monitor}
+
+
+def _as_of_text(value):
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return str(value)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _insurance_after_lock(item, position, starter, candidate_models, context):
+    """The insured starter's game has kicked off: in the final fantasy week insurance is no longer actionable; earlier, an informational
+    next-week line lists the available players whose own games have not kicked off (each can still be added before his own kickoff)."""
+    if _is_final_week(context):
+        return {**item, "state": "NOT_APPLICABLE", "reason": f"Insurance no longer actionable — {starter['name']}'s game is locked."}
+    added = {model["id"] for model in context["added"]}
+    pool = [model for model in candidate_models if model["position"] == position and model["current_week_actionable"] and model["id"] not in added]
+    ordered = sorted(pool, key=lambda model: ((0, model["week_rank"]["ecr"]) if _ranked(model["week_rank"]) else (1, 0.0), model["name"], model["id"]))[:3]
+    week = context.get("week")
+    item.update(label=f"NEXT-WEEK {position} (informational)", confidence="PRELIMINARY", urgency="INFORMATIONAL")
+    for model in ordered:
+        rank = model["week_rank"]
+        item["candidates"].append({**_player_view(model, include_ros=True), "kickoff_utc": model["context"].get("kickoff_utc"), "kickoff_state": "OWN_WINDOW",
+                                   "kickoff_text": f"addable until his own kickoff ({model['context'].get('kickoff_display') or KICKOFF_UNVERIFIED_TEXT})",
+                                   "week_ecr": rank["ecr"] if _ranked(rank) else None})
+    next_week = f"Week {week + 1}" if isinstance(week, int) else "next week"
+    item["trigger"] = (f"{starter['name']}'s game has kicked off, so this week's insurance is closed. If he is hurt in his game, check his status for "
+                       f"{next_week}; the {position}s below can still be added before their own kickoffs. Informational, not a move.")
+    if not ordered:
+        return {**item, "state": "NEXT_WEEK_INFO", "reason": f"{starter['name']}'s game is locked; no available {position} with an open game window is verified."}
+    return {**item, "state": "NEXT_WEEK_INFO", "reason": f"{starter['name']}'s game is locked; informational next-week {position} line."}
+
+
+def _insurance_block(active, candidate_models, moves, context, drop_candidates, open_spots):
+    """waiver.depth_insurance.provisional.v1: optional PRELIMINARY insurance shown beside the Priority Moves; it never enters them or the verdict."""
+    items = [_insurance_item(position, active, candidate_models, context, drop_candidates, open_spots) for position in INSURANCE_POSITIONS]
+    state = min((item["state"] for item in items), key=INSURANCE_STATE_ORDER.index) if items else "NOT_APPLICABLE"
+    return {"contract_id": INSURANCE_CONTRACT_ID, "state": state, "items": items, "rule": INSURANCE_RULE, "confidence": "PRELIMINARY", "urgency": "OPTIONAL",
+            "material": False, "enters_priority_moves": False, "reason": next((item["reason"] for item in items if item["state"] == state), None)}
 
 
 def _position_summary(position, status, reason, **extra):
@@ -1929,6 +2571,11 @@ def _finish(result, state, *, global_reasons):
     # A pass is a full pass only when rest-of-season depth and its materiality were evaluated too; otherwise "Save FAAB" is withheld.
     unverified_depth = sorted({note["position"] for note in result.get("depth_notes") or [] if note["state"] == "UNVERIFIED"})
     full_pass = state == "PASS" and (result.get("rest_of_season") or {}).get("state") == "AVAILABLE" and not unverified_depth
+    final_week = _is_final_week(result)
+    insurance = [item for item in (result.get("insurance") or {}).get("items") or [] if item.get("state") in INSURANCE_AVAILABLE_STATES]
+    if final_week or insurance:
+        # Final fantasy week: unspent FAAB has no later use. Insurance: an optional add exists, so "Save FAAB" would contradict it.
+        full_pass = False
     if state == "BLOCKED":
         headline, detail = "BLOCKED", "Waiver recommendations are withheld because a hard safety check failed."
     elif state == "ACT":
@@ -1945,6 +2592,15 @@ def _finish(result, state, *, global_reasons):
         elif unverified_depth:
             detail += (f" Rest-of-season expert separation could not be verified for {', '.join(unverified_depth)} depth, "
                        "so saving FAAB is not yet supported.")
+        if insurance:
+            with_release = [item["position"] for item in insurance if item.get("state") != "CANDIDATE_NO_RELEASE"]
+            no_release = [item["position"] for item in insurance if item.get("state") == "CANDIDATE_NO_RELEASE"]
+            if with_release:
+                detail += (f" Optional {'/'.join(with_release)} insurance is available (PRELIMINARY); "
+                           "saving FAAB is not recommended until you decide.")
+            if no_release:
+                detail += (f" An optional {'/'.join(no_release)} insurance candidate exists (PRELIMINARY), but no verified release is available; "
+                           "saving FAAB is not recommended until you decide.")
     else:
         headline, detail = "INSUFFICIENT EVIDENCE", "The roster comparison could not be completed, so no move or pass can be supported."
         evidence = result.get("evidence") or {}
@@ -1958,6 +2614,9 @@ def _finish(result, state, *, global_reasons):
     result["verdict"] = {
         "state": state, "headline": headline, "detail": detail, "reasons": list(dict.fromkeys(global_reasons or [])),
         "save_faab": full_pass, "save_faab_text": "Save FAAB." if full_pass else None,
+        # G3: the "no later use" line is for a pass or optional state; incomplete evidence says so instead of reading as "nothing to do"; never for ACT.
+        "final_week_text": (None if not final_week or executable else FINAL_WEEK_NO_ADD_TEXT if state in ("PASS", "OPTIONAL")
+                            else FINAL_WEEK_INCOMPLETE_TEXT if state == "INSUFFICIENT_EVIDENCE" else None),
         "hold_text": " · ".join(holds) if holds else None,
         "counts": {"moves": len(moves), "executable": len(executable), "monitor": sum(1 for move in moves if move["decision"] == "MONITOR")},
     }
@@ -2052,6 +2711,9 @@ def _plan_positions(decision: Mapping[str, Any]) -> list[dict[str, Any]]:
             details.append(f"#{move.get('priority')} {move.get('state_label')}: {add}" + (f" over {move['over']['player']}" if move.get("over") else ""))
         for move in released:
             details.append(f"{move['drop']['player']} released by #{move.get('priority')}")
+        for item in (decision.get("insurance") or {}).get("items") or []:
+            if item.get("position") == position and item.get("state") in INSURANCE_AVAILABLE_STATES and item.get("candidates"):
+                details.append(f"Optional insurance (PRELIMINARY): {item['candidates'][0]['player']}")
         if not at and summary.get("reason"):
             details.append(summary["reason"])
         rows.append({"position": position, "label": label, "status": status, "detail": " · ".join(details)})
@@ -2181,11 +2843,130 @@ def build_manager_plan(decision: Mapping[str, Any] | None, *, market: Mapping[st
         headline = verdict.get("headline") or state.replace("_", " ")
     candidates = [entry for entry in (decision.get("drop_candidates") or {}).get("players") or [] if entry.get("state") in ("VERIFIED_DROP", "RELEASABLE")]
     plan_best = _plan_move(best)
+    insurance = [item for item in (decision.get("insurance") or {}).get("items") or [] if item.get("state") in INSURANCE_AVAILABLE_STATES]
+    actions = _plan_action_rows(decision, verdict, best, monitors, insurance)
     return {"contract_id": MANAGER_PLAN_CONTRACT_ID, "state": state, "headline": headline, "detail": verdict.get("detail"), "reasons": list(verdict.get("reasons") or []),
             "best_move": plan_best, "backup_claims": (plan_best or {}).get("claims") or [], "more_moves": [_plan_move(move) for move in executable[1:]],
             "monitor": [_plan_move(move) for move in monitors], "faab": _plan_faab(decision, best or (monitors[0] if monitors else None), market),
             "drop_candidates": candidates[:3], "drop_candidates_rule": (decision.get("drop_candidates") or {}).get("rule"),
-            "positions": _plan_positions(decision), "blockers": list(decision.get("blockers") or []), "submits_transactions": False}
+            "positions": _plan_positions(decision), "blockers": list(decision.get("blockers") or []), "submits_transactions": False, **actions}
+
+
+KICKOFF_UNVERIFIED_TEXT = "NOT VERIFIED — CHECK SLEEPER"
+
+
+def _option_lose_text(option, decision):
+    """'<status this week>; you lose him for <weeks>' for one insurance release alternative (restated from the engine's option)."""
+    week, final = decision.get("week"), decision.get("final_week")
+    status = "Out this week" if option.get("cannot_play") else "can play this week"
+    if _is_final_week(decision):
+        return f"{status}; final fantasy week, nothing later is given up"
+    if isinstance(final, int) and isinstance(week, int) and week < final:
+        return f"{status}; you lose him for " + (f"Week {final}" if final == week + 1 else f"Weeks {week + 1}–{final}")
+    return f"{status}; you lose him for the remaining weeks"
+
+
+def _insurance_trigger_text(item):
+    return str(item.get("trigger") or "").strip()
+
+
+def _plan_deadline(utc, display, text):
+    return (utc or "", text.format(when=display or KICKOFF_UNVERIFIED_TEXT), utc is None)
+
+
+def _plan_action_rows(decision, verdict, best, monitors, insurance):
+    """Action-first rows for the Waiver Plan, restated from the decision (no new decision logic, no bid, no probability). Protect and
+    Monitor read the decision's watchlist, the same source as the playoff view."""
+    kickoffs = decision.get("kickoffs") or {}
+    week = decision.get("week")
+    final = _is_final_week(decision)
+    # Backup option: the optional insurance block (trigger first, then the candidates), an informational next-week line, or none needed.
+    all_items = (decision.get("insurance") or {}).get("items") or []
+    if insurance:
+        parts = []
+        for item in insurance:
+            names = "; ".join(f"{cand['player']} ({cand.get('team')}, {cand.get('kickoff_text')})" for cand in item.get("candidates") or [])
+            starter = item.get("starter") or {}
+            health = f" {item['health_as_of_text']}" if item.get("health_as_of_text") else ""
+            release = (" No verified release available." if item["state"] == "CANDIDATE_NO_RELEASE" else "")
+            parts.append(f"{_insurance_trigger_text(item)} Candidates: {names}. {item['position']} insurance for {starter.get('player')} — "
+                         f"{item.get('label')} (optional, PRELIMINARY).{release}{health}")
+        backup = {"state": "INSURANCE", "text": " ".join(parts)}
+    elif any(item.get("state") == "NEXT_WEEK_INFO" for item in all_items):
+        item = next(item for item in all_items if item.get("state") == "NEXT_WEEK_INFO")
+        names = "; ".join(f"{cand['player']} ({cand.get('team')}, {cand.get('kickoff_text')})" for cand in item.get("candidates") or [])
+        backup = {"state": "NEXT_WEEK_INFO", "text": f"{_insurance_trigger_text(item)}" + (f" Available: {names}." if names else f" {item.get('reason')}")}
+    elif final and any(item.get("state") == "NOT_APPLICABLE" and "no longer actionable" in str(item.get("reason")) for item in all_items):
+        backup = {"state": "NONE", "text": next(item["reason"] for item in all_items if "no longer actionable" in str(item.get("reason")))}
+    else:
+        backup = {"state": "NONE", "text": "None needed"}
+    # Who to drop: the move's verified drop now; insurance releases only behind the trigger, as alternatives.
+    if best and best.get("drop"):
+        drop_text = f"{best['drop']['player']} ({best['drop']['position']}) — part of Priority Move #{best.get('priority')}."
+        if best["drop"].get("lineup_change"):
+            drop_text += f" {best['drop']['lineup_change']}"
+    elif best:
+        drop_text = f"Nobody — open roster spot (Priority Move #{best.get('priority')})."
+    else:
+        drop_text = "Nobody — no Priority Move releases a player."
+    insurance_drop = []
+    for item in insurance:
+        if item["state"] == "AVAILABLE_OPEN_SPOT":
+            insurance_drop.append(f"Only if you add {item['position']} insurance: nobody (open roster spot).")
+        elif item["state"] == "CANDIDATE_NO_RELEASE":
+            insurance_drop.append(f"Only if you add {item['position']} insurance: no verified release available.")
+        else:
+            options = " or ".join(f"{option['player']} ({option['position']}; {_option_lose_text(option, decision)})"
+                                  for option in item.get("options") or [] if (option.get("safety") or {}).get("state") == "SAFE")
+            insurance_drop.append(f"Only if you add {item['position']} insurance: release ONE of {options} ({item.get('options_label') or 'alternatives — choose one, not cumulative'}).")
+    # Who to protect / who to monitor: the shared watchlist.
+    watch = decision.get("watchlist") or {}
+    protect = [f"{entry['player']} ({entry['position']}) — {str(entry.get('reason') or '').strip().rstrip('.')}"
+               for entry in watch.get("protect") or [] if entry.get("kind") != "LOCKED"]
+    locked = [entry["player"] for entry in watch.get("locked") or []]
+    if locked:
+        protect.append("Locked (can't be dropped): " + ", ".join(locked))
+    if not watch:
+        protect = [f"{entry['player']} ({entry['position']}) — {entry['reason']}" for entry in decision.get("protect") or []]
+    monitor = [entry["text"] for entry in watch.get("monitor") or []]
+    # Save FAAB? The move and the spending are separate; no bid amount is invented (bid guidance stays in the FAAB line).
+    if verdict.get("save_faab"):
+        save = {"answer": "Yes", "reason": "No supported move and no optional insurance; rest-of-season depth was checked."}
+    elif best:
+        keep = ("This is the league's final fantasy week, so unspent FAAB has no later use." if final
+                else f"Keep the rest for Week {week + 1}." if isinstance(week, int) else "Keep the rest for later weeks.")
+        save = {"answer": "No", "reason": f"Spend on Priority Move #{best.get('priority')}: yes (bid guidance below; no value-based bid). {keep}"}
+    elif verdict.get("final_week_text"):
+        save = {"answer": "No", "reason": verdict["final_week_text"] + "."
+                + (" Optional insurance is offered (PRELIMINARY) — see Backup option; decide on it before kickoff." if insurance else "")}
+    elif insurance:
+        save = {"answer": "No", "reason": "Optional insurance is available (PRELIMINARY); decide on it before saving FAAB."}
+    else:
+        save = {"answer": "No", "reason": _first_sentence(verdict.get("detail")) or "Saving FAAB is not supported by the current evidence."}
+    # Before kickoff: every deadline in time order (unverified ones last), numbered.
+    deadlines = []
+    for move in [move for move in decision.get("moves") or [] if move.get("decision") in ("ADD", "ADD_DROP")]:
+        involved = [player for player in (move.get("add"), move.get("drop")) if player]
+        known = [(kickoffs.get(player.get("player_id")) or {}) for player in involved]
+        if involved and all(item.get("kickoff_utc") for item in known):
+            player, item = min(zip(involved, known), key=lambda pair: pair[1]["kickoff_utc"])
+            deadlines.append(_plan_deadline(item["kickoff_utc"], item.get("kickoff_display"),
+                                            f"{{when}} — make Priority Move #{move.get('priority')} before {_possessive(player.get('player'))} game locks."))
+        else:
+            deadlines.append(_plan_deadline(None, None, f"{{when}} — Priority Move #{move.get('priority')} lock time."))
+    for item in insurance:
+        starter = item.get("starter") or {}
+        deadlines.append(_plan_deadline(starter.get("kickoff_utc"), starter.get("kickoff_display"),
+                                        f"{{when}} — {starter.get('player')} ({item['position']}) kicks off: the insurance decision must be made before then."))
+    if deadlines:
+        rank = decision.get("rank_validity") or {}
+        if rank.get("expires_utc"):
+            deadlines.append(_plan_deadline(rank["expires_utc"], rank.get("expires_display"), "{when} — " + (f"Week {week}" if isinstance(week, int) else "This week's")
+                                            + " ranks expire; rank-based moves need fresh ranks after this."))
+    deadlines.sort(key=lambda entry: (entry[2], entry[0]))
+    lines = [f"{index}. {text}" for index, (_, text, _) in enumerate(deadlines, 1)] or ["No recommended move or insurance depends on a kickoff this week."]
+    return {"backup_option": backup, "who_to_drop": {"text": drop_text, "insurance": insurance_drop}, "protect": protect, "monitor_rows": monitor,
+            "save_faab": save, "before_kickoff": lines, "insurance": insurance, "rank_validity": decision.get("rank_validity")}
 
 
 def selected_player_priority(decision: Mapping[str, Any] | None, player_id: Any) -> dict[str, Any] | None:

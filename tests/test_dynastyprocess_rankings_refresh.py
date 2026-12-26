@@ -414,3 +414,104 @@ def test_viewing_waivers_reads_the_published_cache_and_never_acquires_refreshes_
     assert response.status_code == 200 and len(reads) == 1 and reads[0].endswith("/dynastyprocess-rankings.json")
     assert f"Last successful refresh:</strong> {NOW.isoformat()}" in response.get_data(as_text=True)
     assert (path.read_bytes(), path.stat().st_mtime_ns) == (published, modified)
+
+
+# Transient upstream failures: _fetch retries HTTP 429/5xx and connection errors with a short, injectable backoff.
+
+LATEST = "https://raw.githubusercontent.com/DynastyProcess/data/abc/files/fp_latest_weekly.csv"
+
+
+class _Response:
+    def __init__(self, status, content=b"ok"):
+        self.status_code, self.content = status, content
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise AssertionError("raise_for_status must not be reached for an error status")
+
+
+def _getter(*outcomes):
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        outcome = outcomes[len(calls) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _Response(outcome)
+    return get, calls
+
+
+def test_a_transient_503_is_retried_and_the_retry_succeeds():
+    get, calls = _getter(503, 200)
+    sleeps = []
+    assert dynastyprocess_rankings._fetch(LATEST, get=get, sleep=sleeps.append) == b"ok"
+    assert (len(calls), sleeps) == (2, [1])
+
+
+def test_a_connection_error_is_retried():
+    import requests
+    get, calls = _getter(requests.ConnectionError("reset"), 429, 200)
+    sleeps = []
+    assert dynastyprocess_rankings._fetch(LATEST, get=get, sleep=sleeps.append) == b"ok" and sleeps == [1, 3]
+
+
+def test_three_503s_fail_with_the_url_and_status_recorded(tmp_path, monkeypatch):
+    get, calls = _getter(503, 503, 503)
+    sleeps = []
+    with pytest.raises(dynastyprocess_rankings.RankingFetchError) as raised:
+        dynastyprocess_rankings._fetch(LATEST + "?token=secret", get=get, sleep=sleeps.append)
+    error = raised.value
+    assert (len(calls), sleeps, error.status, error.attempts, error.url) == (3, [1, 3], 503, 3, LATEST)
+    assert "secret" not in str(error)
+    # The refresh records the failing URL and status, keeping the "Ranking refresh failed:" prefix.
+    path = tmp_path / "rankings.json"
+    snapshot = dynastyprocess_rankings.refresh(path, fetch=lambda url: (_ for _ in ()).throw(dynastyprocess_rankings.RankingFetchError(LATEST, status=503, attempts=3)),
+                                               now=NOW, force=True)
+    assert snapshot["refresh_error"] == f"Ranking refresh failed: HTTPError — {LATEST} (HTTP 503 after 3 attempts)"
+    assert snapshot["refresh_error_detail"] == {"url": LATEST, "status": 503, "attempts": 3}
+
+
+def test_a_404_fails_immediately_without_retrying():
+    get, calls = _getter(404, 200)
+    sleeps = []
+    with pytest.raises(dynastyprocess_rankings.RankingFetchError) as raised:
+        dynastyprocess_rankings._fetch(LATEST, get=get, sleep=sleeps.append)
+    assert (len(calls), sleeps, raised.value.status, raised.value.attempts) == (1, [], 404, 1)
+
+
+def test_no_retry_is_started_past_the_overall_deadline():
+    # The first attempt took 25 s (e.g. a slow 503): starting another attempt would exceed the 25 s retry budget, so the fetch stops.
+    # Clock reads: start, the per-request timeout cap (R2), then the retry check.
+    get, calls = _getter(503, 200)
+    sleeps, ticks = [], iter([0.0, 0.0, 25.0])
+    with pytest.raises(dynastyprocess_rankings.RankingFetchError) as raised:
+        dynastyprocess_rankings._fetch(LATEST, get=get, sleep=sleeps.append, clock=lambda: next(ticks))
+    assert (len(calls), sleeps, raised.value.status, raised.value.attempts) == (1, [], 503, 1)
+
+
+def test_zero_attempts_still_makes_one_request():
+    get, calls = _getter(503)
+    with pytest.raises(dynastyprocess_rankings.RankingFetchError) as raised:
+        dynastyprocess_rankings._fetch(LATEST, get=get, sleep=lambda s: None, attempts=0)
+    assert (len(calls), raised.value.status, raised.value.attempts) == (1, 503, 1)
+
+
+def test_r2_a_full_length_timeout_is_retried_within_the_overall_deadline():
+    # O-R1-4: each request times out after 10 s (capped at the time left), so one full-length timeout is retried inside the 25 s deadline.
+    import requests
+    now, timeouts, sleeps = [0.0], [], []
+
+    def get(url, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        now[0] += kwargs["timeout"]
+        raise requests.Timeout("read timeout")
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    with pytest.raises(dynastyprocess_rankings.RankingFetchError) as raised:
+        dynastyprocess_rankings._fetch(LATEST, get=get, sleep=sleep, clock=lambda: now[0])
+    assert (dynastyprocess_rankings.FETCH_REQUEST_TIMEOUT_SECONDS, dynastyprocess_rankings.FETCH_RETRY_DEADLINE_SECONDS) == (10, 25)
+    assert timeouts == [10, 10, 1] and sleeps == [1, 3] and raised.value.attempts == 3 and now[0] <= 25

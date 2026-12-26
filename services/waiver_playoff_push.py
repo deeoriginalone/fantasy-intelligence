@@ -859,7 +859,8 @@ def _defense_options(ctx, current, view, week_call, playoff_call, clearly, relea
          "missing": week_missing + stats["missing"],
          "roster_cost": add_cost,
          "safe_drop": (f"Verified by Priority Move #{move.get('priority')}." if engine and covers_best
-                       else f"Bench release possible: {bench}." if releasable else no_bench)},
+                       else ("Bench release possible (alternatives — choose one, not cumulative): " if len(releasable) > 1 else "Bench release possible: ")
+                       + f"{bench}." if releasable else no_bench)},
         {"option": HOLD_EXTRA_DEFENSE + (" — WATCHLIST" if releasable and extra else ""), "action": WATCHLIST if releasable and extra else NO_RECOMMENDATION,
          "summary": (_hold_outcomes(extra, releasable, held_after, (move or {}).get("drop")) if releasable and extra
                      else f"Covered by Priority Move #{move.get('priority')}, which adds {best['player']}; no other defense is clearly ahead to pair with it."
@@ -869,8 +870,10 @@ def _defense_options(ctx, current, view, week_call, playoff_call, clearly, relea
          "immediate": "No change to this week's starter.",
          "playoff": f"Adds {extra['player']} beside {_joined(held_after)}." if extra and held_after else "No other defense is clearly ahead to pair with yours.",
          "evidence": ["The shared waiver decision's drop candidates"], "missing": [] if releasable else ["A verified bench release"],
-         "roster_cost": f"Releases a bench player ({bench})." if releasable else "Would weaken your bench: no bench player is releasable.",
-         "safe_drop": f"Bench release possible: {bench}." if releasable else no_bench},
+         "roster_cost": (f"Releases ONE bench player ({bench}) — alternatives, choose one, not cumulative"
+                         + ("; the same releases are offered for QB insurance." if _insurance_items(ctx.decision) else ".")
+                         if releasable else "Would weaken your bench: no bench player is releasable."),
+         "safe_drop": f"Bench release possible (alternatives — choose one, not cumulative): {bench}." if releasable else no_bench},
     ]
     if engine:
         # The decision releases the current defense: its card states that release (never KEEP), and keeping it means skipping the move.
@@ -985,6 +988,10 @@ def _roster_plan(decision, roster, schedule, playoff_weeks) -> dict[str, Any]:
     protect = [{"player": player.get("player"), "position": normalize_position(player.get("position")), "reason": statuses[str(player.get("player_id"))].get("reason")}
                for player in bench if (statuses.get(str(player.get("player_id"))) or {}).get("state") == "PROTECTED"
                and str(player.get("player_id")) not in released]
+    if isinstance(decision.get("watchlist"), Mapping):
+        # One protect source: the decision's watchlist, shared with the Waiver Plan "Who to protect" row and the playoff view.
+        protect = [{"player": item.get("player"), "position": item.get("position"), "reason": item.get("reason")}
+                   for item in decision["watchlist"].get("protect") or []]
     used = _move_drop_ids(decision)
     flexibility = (f"{len(releasable)} bench player(s) are releasable by the engine's rules{' after the Priority Moves' if used else ''}: "
                    + ", ".join(f"{entry['player']} ({entry['position']})" for entry in releasable) + "."
@@ -1001,6 +1008,213 @@ def _roster_plan(decision, roster, schedule, playoff_weeks) -> dict[str, Any]:
     else:
         bye_text = "; ".join(f"Week {week} byes: {', '.join(teams)}" for week, teams in byes.items() if teams) + "."
     return {"weaknesses": weaknesses, "protect": protect, "flexibility": flexibility, "playoff_byes": bye_text}
+
+
+CHAMPIONSHIP_VIEW_CONTRACT_ID = "waiver.championship_view.v1"
+CHAMPIONSHIP_VIEW_POSITIONS = ("QB", "RB", "WR", "TE", "FLEX", "K", "DEF")
+INSURANCE_READY_STATES = ("AVAILABLE_WITH_RELEASE", "AVAILABLE_OPEN_SPOT", "CANDIDATE_NO_RELEASE")
+
+
+def _insurance_items(decision) -> list[dict[str, Any]]:
+    return [item for item in (decision.get("insurance") or {}).get("items") or [] if item.get("state") in INSURANCE_READY_STATES]
+
+
+def _insurance_text(item) -> str:
+    """Trigger first, then the candidates, then the release alternatives (never reads as a standing drop)."""
+    names = "; ".join(f"{cand.get('player')} ({cand.get('team')}, {cand.get('kickoff_text')})" for cand in item.get("candidates") or [])
+    if item.get("state") == "AVAILABLE_OPEN_SPOT":
+        release = "No release needed (open roster spot)."
+    elif item.get("state") == "CANDIDATE_NO_RELEASE":
+        release = "Release: no verified release available."
+    else:
+        safe = [f"{option['player']} ({option['position']})" for option in item.get("options") or [] if (option.get("safety") or {}).get("state") == "SAFE"]
+        # Guardian N1: never render "ONE of  —"; with no SAFE option the no-release wording is used.
+        release = ("Release (only then): ONE of " + " or ".join(safe) + f" — {item.get('options_label')}.") if safe else "Release: no verified release available."
+    return f"{item.get('trigger') or ''} Candidates: {names}. {release} {item.get('label')} — optional, PRELIMINARY.".strip()
+
+
+def _insurance_short_text(item) -> str:
+    trigger = str(item.get("trigger") or "")
+    condition = trigger.split(": add ")[0] if ": add " in trigger else f"ONLY IF your {item.get('position')} starter is ruled out"
+    return f"{condition}: {INSURANCE_SHORT_TEXT.format(position=item.get('position'))}"
+
+
+INSURANCE_SHORT_TEXT = "{position} insurance (conditional; optional, PRELIMINARY) — see Backup option in the Waiver Plan."
+
+
+def _view_title(championship_week, game):
+    if not championship_week:
+        return "SEMIFINAL VIEW"
+    if game == "CHAMPIONSHIP":
+        return "CHAMPIONSHIP VIEW"
+    if game == "3RD_PLACE":
+        return "3RD-PLACE GAME VIEW"
+    return "FINAL-WEEK VIEW"
+
+
+def _watch_columns(decision, position) -> tuple[list[str], list[str]]:
+    """The protect and monitor entries for one position, read from the decision's single watchlist (shared with the Waiver Plan rows)."""
+    watch = decision.get("watchlist") or {}
+    protect = [f"{item.get('player')} — {_sentence(item.get('reason'))}" for item in watch.get("protect") or []
+               if item.get("position") == position and item.get("kind") != "LOCKED"]
+    locked = [item.get("player") for item in watch.get("locked") or [] if item.get("position") == position]
+    if locked:
+        protect.append("Locked (can't be dropped): " + ", ".join(locked))
+    monitor = [item.get("text") for item in watch.get("monitor") or [] if item.get("position") == position]
+    return protect, monitor
+
+
+def _sentence(text) -> str:
+    return str(text or "").strip().rstrip(".")
+
+
+def _championship_view(decision, *, kicker, defense, plan, playoffs, week, phase, roster, bracket_game=None) -> dict[str, Any] | None:
+    """waiver.championship_view.v1: the Priority Moves, kicker, defense and insurance outputs restated per lineup position. No new decision:
+    every row reads the shared decision (FLEX lists facts only, because ranks are positional). Protect and Monitor come from the decision's
+    watchlist, the same source as the Waiver Plan rows."""
+    if phase != "PLAYOFFS":
+        return None
+    final = decision.get("final_week")
+    final_round = (isinstance(final, int) and final == week) or (playoffs.get("championship_week") is not None and playoffs.get("championship_week") == week)
+    title = _view_title(final_round, bracket_game)
+    moves = decision.get("moves") or []
+    positions = decision.get("positions") or {}
+    kickoffs = decision.get("kickoffs") or {}
+    insurance = {item["position"]: item for item in _insurance_items(decision)}
+    rows = []
+    for position in CHAMPIONSHIP_VIEW_POSITIONS:
+        if position == "FLEX":
+            flex = [player for player in roster or [] if player.get("is_starter") is True and "FLEX" in str(player.get("lineup_slot") or "").upper()]
+            facts = [f"{player.get('player')} ({normalize_position(player.get('position'))}) starts at FLEX, kickoff "
+                     f"{(kickoffs.get(str(player.get('player_id'))) or {}).get('kickoff_display') or 'NOT VERIFIED — CHECK SLEEPER'}" for player in flex]
+            rows.append({"position": "FLEX", "best": "Facts only: " + ("; ".join(facts) if facts else "no FLEX starter is listed") + ".",
+                         "backup": "See the RB, WR and TE rows.", "protect": "—", "monitor": "Ranks are positional; the FLEX choice is yours.",
+                         "facts_only": True})
+            continue
+        at = [move for move in moves if move.get("position") == position]
+        executable = next((move for move in at if move.get("decision") in ("ADD", "ADD_DROP")), None)
+        monitored = [move for move in at if move.get("decision") == "MONITOR"]
+        summary = positions.get(position) or {}
+        if executable:
+            add, drop = (executable.get("add") or {}).get("player"), (executable.get("drop") or {}).get("player")
+            best = (f"#{executable.get('priority')} {executable.get('state_label')}: ADD {add}" + (f" · DROP {drop}" if drop else "")
+                    + (f" ({executable['confidence']})" if executable.get("confidence") else "") + (f" · {executable.get('urgency')}" if executable.get("urgency") else ""))
+        elif monitored:
+            move = monitored[0]
+            best = f"#{move.get('priority')} {move.get('state_label')}" + (f": {(move.get('add') or {}).get('player')}" if move.get("add") else "")
+        elif summary.get("status") == "HOLD":
+            best = "None — " + (_sentence(summary.get("reason")) or "no supported upgrade") + "."
+        elif summary.get("status") == "NOT_APPLICABLE":
+            best = "Not applicable — no starting slot."
+        else:
+            best = summary.get("reason") or "No supported comparison."
+        backup = "None"
+        if position in insurance:
+            backup = INSURANCE_SHORT_TEXT.format(position=position)
+        elif executable and executable.get("fallbacks"):
+            first = executable["fallbacks"][0]
+            backup = f"Backup claim: {first.get('player')} ({((first.get('claim') or {}).get('state') or 'NOT_EVALUATED').replace('_', ' ')})"
+        elif position == "K" and (kicker or {}).get("alternatives"):
+            backup = f"Watch: {kicker['alternatives'][0].get('player')} (kicker card; not a move)"
+        elif position == "DEF":
+            option = next((item for item in (defense or {}).get("options") or [] if item.get("option") == PLAYOFF_DEFENSE_OPTION and item.get("player")), None)
+            if option:
+                backup = f"{option['player']} — {option.get('action')} (defense card)"
+        if position == "DEF":
+            held = _defenses_after_moves(decision, roster)
+            if held:
+                backup = f"{backup}. DEFs on your roster after the Priority Moves: {held}" if backup != "None" else f"DEFs on your roster after the Priority Moves: {held}"
+        protect, monitor = _watch_columns(decision, position)
+        rows.append({"position": position, "best": best, "backup": backup, "protect": "; ".join(protect) or "—", "monitor": "; ".join(monitor) or "—",
+                     "protect_items": protect, "monitor_items": monitor, "facts_only": False})
+    note = "Restates the Priority Moves, kicker, defense and insurance outputs; it adds no decision. Ranks are positional, so FLEX lists facts only."
+    if final_round and title == "FINAL-WEEK VIEW":
+        note += " Your bracket game (championship or 3rd place) is not verified from Sleeper's bracket yet."
+    return {"contract_id": CHAMPIONSHIP_VIEW_CONTRACT_ID, "title": title, "week": week, "championship": title == "CHAMPIONSHIP VIEW",
+            "final_round": final_round, "bracket_game": bracket_game, "rows": rows, "note": note}
+
+
+def _defenses_after_moves(decision, roster) -> str:
+    """Facts only: the defenses held after the executable Priority Moves (added ones marked), never a ranking."""
+    moves = [move for move in decision.get("moves") or [] if move.get("decision") in ("ADD", "ADD_DROP")]
+    dropped = {str((move.get("drop") or {}).get("player_id")) for move in moves if move.get("drop")}
+    held = [str(player.get("player")) for player in roster or [] if normalize_position(player.get("position")) == "DEF"
+            and str(player.get("player_id")) not in dropped]
+    held += [f"{(move.get('add') or {}).get('player')} (ADD #{move.get('priority')})" for move in moves if move.get("position") == "DEF"]
+    return ", ".join(held)
+
+
+BRACKET_GAMES = {None: "ALIVE", 1: "CHAMPIONSHIP", 3: "3RD_PLACE"}
+BRACKET_FAAB_UNRESOLVED = ("Bracket FAAB not shown: Sleeper's bracket does not yet resolve every team in this round, or a team's remaining "
+                           "budget is not reported.")
+
+
+def _bracket_team(match, key, by_match):
+    """A bracket slot's roster: the stored team, else the winner/loser of the match it comes from (only once Sleeper records it)."""
+    if match.get(key) is not None:
+        return match.get(key)
+    source = match.get(f"{key}_from") or {}
+    for outcome in ("w", "l"):
+        if isinstance(source, Mapping) and source.get(outcome) is not None:
+            return (by_match.get(_int(source.get(outcome))) or {}).get(outcome)
+    return None
+
+
+def _bracket_game(bracket, settings, week, owner_id) -> str | None:
+    """The owner's game this round from Sleeper's bracket (CHAMPIONSHIP for p=1, 3RD_PLACE for p=3, ALIVE for a title-path game), or None
+    when the bracket does not resolve it (never guessed)."""
+    start = _int(settings.get("playoff_week_start"))
+    if not bracket or not start or settings.get("playoff_round_type") != 0 or _int(week) is None or owner_id is None:
+        return None
+    current = int(week) - start + 1
+    by_match = {_int(match.get("m")): match for match in bracket if isinstance(match, Mapping)}
+    for match in bracket:
+        if isinstance(match, Mapping) and _int(match.get("r")) == current and match.get("p") in BRACKET_GAMES:
+            if owner_id in (_bracket_team(match, "t1", by_match), _bracket_team(match, "t2", by_match)):
+                return BRACKET_GAMES[match.get("p")]
+    return None
+
+
+def _bracket_faab(bracket, rosters, standings, settings, week, owner_id=None) -> dict[str, Any] | None:
+    """FAAB remaining for the teams in this week's bracket round (title path games, plus the championship and 3rd-place games of the final
+    round), only when every value is verified by Sleeper; else an UNRESOLVED disclosure. None when the bracket format is not supported."""
+    start, budget = _int(settings.get("playoff_week_start")), _int(settings.get("waiver_budget"))
+    if not bracket or not start or settings.get("playoff_round_type") != 0 or budget is None or _int(week) is None:
+        return None
+    unresolved = {"state": "UNRESOLVED", "rows": [], "game": None, "opponent": None, "text": BRACKET_FAAB_UNRESOLVED}
+    current = int(week) - start + 1
+    by_match = {_int(match.get("m")): match for match in bracket if isinstance(match, Mapping)}
+    matches = [match for match in bracket if isinstance(match, Mapping) and _int(match.get("r")) == current and match.get("p") in BRACKET_GAMES]
+    if not matches:
+        return unresolved
+    names = {row["roster_id"]: row["team"] for row in standings or []}
+    by_id = {row.get("roster_id"): row for row in rosters or [] if isinstance(row, Mapping)}
+    games, rows = [], []
+    for match in matches:
+        pair = [_bracket_team(match, key, by_match) for key in ("t1", "t2")]
+        if any(team is None for team in pair):
+            return unresolved
+        game = []
+        for team in pair:
+            used = _int(((by_id.get(team) or {}).get("settings") or {}).get("waiver_budget_used"))
+            if used is None or team not in names:
+                return unresolved
+            row = {"roster_id": team, "team": names[team], "remaining": budget - used, "game": BRACKET_GAMES[match.get("p")]}
+            game.append(row)
+            rows.append(row)
+        games.append((match.get("p"), game))
+    mine = next(((p, game) for p, game in games if any(row["roster_id"] == owner_id for row in game)), None) if owner_id is not None else None
+    opponent = next((row for row in mine[1] if row["roster_id"] != owner_id), None) if mine else None
+    if all(p is None for p, _ in games):
+        text = "FAAB remaining for teams alive in the bracket (Sleeper): " + ", ".join(f"{row['team']} ${row['remaining']}" for row in rows) + "."
+    else:
+        labels = {1: "Championship", 3: "3rd place", None: "Playoff game"}
+        text = "FAAB remaining (Sleeper): " + "; ".join(f"{labels[p]} — " + " vs ".join(f"{row['team']} ${row['remaining']}" for row in game)
+                                                         for p, game in games) + "."
+    game = BRACKET_GAMES[mine[0]] if mine else None
+    return {"state": "VERIFIED", "rows": rows, "text": text, "game": game, "opponent": opponent,
+            "opponent_text": (f"Your {'championship' if game == 'CHAMPIONSHIP' else '3rd-place game' if game == '3RD_PLACE' else 'playoff'} opponent "
+                              f"{opponent['team']} has ${opponent['remaining']} FAAB remaining (Sleeper).") if opponent else None}
 
 
 def build_playoff_push(*, decision: Mapping[str, Any] | None, league: Mapping[str, Any] | None, users: Sequence[Mapping[str, Any]] | None,
@@ -1086,8 +1300,18 @@ def build_playoff_push(*, decision: Mapping[str, Any] | None, league: Mapping[st
                  "text": "Bids are your call: league history is descriptive and no value-based or winning-bid estimate exists.",
                  "league_median_remaining": (((market or {}).get("budget_context") or {}).get("distribution") or {}).get("median_remaining"),
                  "lines": [line for line in (running_backs["market"], defense["market"]) if line]}
+    bracket_faab = _bracket_faab(bracket, rosters, standings, settings, week, owner_id) if phase == "PLAYOFFS" else None
+    if bracket_faab and bracket_faab["state"] == "VERIFIED":
+        faab_view["bracket"] = bracket_faab
+    elif bracket_faab:
+        faab_view["bracket_disclosure"] = bracket_faab["text"]
+    insurance_items = _insurance_items(decision)
+    if insurance_items and any(item.get("options") for item in insurance_items) and _spare_releases(decision):
+        plan["alternatives_note"] = ("Insurance and the extra-defense card draw on the same releasable players: alternatives, not cumulative.")
     center = _action_center(decision=decision, week=week, phase=phase, playoffs=playoffs, opponent=opponent, me=me, running_backs=running_backs,
                             defense=defense, plan=plan, faab=faab_view, deadline=waiver_deadline(transaction_history), now=now)
+    championship_view = _championship_view(decision, kicker=kicker, defense=defense, plan=plan, playoffs=playoffs, week=week, phase=phase, roster=roster,
+                                           bracket_game=_bracket_game(bracket, settings, week, owner_id) if phase == "PLAYOFFS" else None)
     return {
         **base, "state": "AVAILABLE", "phase": phase, "title": title,
         "subtitle": "Final regular-season week" if phase == "FINAL_REGULAR_SEASON_WEEK" else None,
@@ -1096,7 +1320,7 @@ def build_playoff_push(*, decision: Mapping[str, Any] | None, league: Mapping[st
         "now": now, "risks": risks or ["No starter is on a bye or carries an injury designation this week."], "readiness": readiness,
         "running_backs": running_backs, "best_additional_player": best_additional_player, "kicker": kicker,
         "defense": defense, "plan": plan, "faab": faab_view, "playoff_weeks": playoff_weeks,
-        "action_center": center,
+        "action_center": center, "championship_view": championship_view,
     }
 
 
@@ -1130,6 +1354,13 @@ def _action_center(*, decision, week, phase, playoffs, opponent, me, running_bac
         top = {"action": MONITOR, "text": f"Watch {item['player']} ({str(item['health_state']).title()}) before kickoff; {cover}. No waiver move is supported yet."}
     else:
         top = {"action": NO_RECOMMENDATION, "text": now}
+    # waiver.depth_insurance.provisional.v1: optional insurance tops the center only when nothing else does; otherwise it is a secondary item.
+    # UX B1: the full trigger-first text only when insurance is the top item; as a secondary item it is a short conditional pointer.
+    items = _insurance_items(decision)
+    insurance = [{"action": OPTIONAL_MOVE, "text": _insurance_short_text(item)} for item in items]
+    if insurance and top["action"] == NO_RECOMMENDATION:
+        top = {"action": OPTIONAL_MOVE, "text": _insurance_text(items[0])}
+        insurance = insurance[1:]
     current = (defense.get("current") or {}).get("player")
     if ranks_ready:
         changes = [f"Week {week} consensus ranks are published: the Priority Moves are authoritative, and no preliminary item is shown.",
@@ -1169,5 +1400,5 @@ def _action_center(*, decision, week, phase, playoffs, opponent, me, running_bac
         "safe_drop": {"label": "SAFE DROP VERIFIED" if releasable else NO_SAFE_DROP, "players": [{"player": entry.get("player"), "position": entry.get("position"),
                                                                                                     "label": entry.get("label")} for entry in releasable],
                       "protect": plan.get("protect") or [], "text": plan.get("flexibility")},
-        "faab": faab, "changes": changes, "limitations": limits, "states": list(ACTION_STATES),
+        "faab": faab, "changes": changes, "limitations": limits, "states": list(ACTION_STATES), "secondary": insurance,
     }

@@ -10,7 +10,8 @@ from jinja2 import Environment, FileSystemLoader
 
 from services.team_codes import CANONICAL_TEAMS
 from services.team_defense_evidence import POINTS_ALLOWED_MISSING, STAT_FIELDS
-from services.waiver_playoff_push import ACTION_STATES, DEFENSE_STATS_MISSING, _hold_outcomes, build_playoff_push, push_candidate_facts, waiver_deadline
+from services.waiver_playoff_push import (ACTION_STATES, DEFENSE_STATS_MISSING, _bracket_faab, _bracket_game, _hold_outcomes, build_playoff_push,
+                                         push_candidate_facts, waiver_deadline)
 from tests.test_waiver_roster_decision import WEEK, candidate, decide, player, rank, rollover_rankings, ros
 
 LEAGUE = {"settings": {"playoff_week_start": WEEK + 1, "playoff_teams": 6, "playoff_round_type": 0}}
@@ -684,3 +685,184 @@ def test_an_optional_move_carries_the_same_tag_wherever_the_defense_section_rest
         replace = next(o for o in push["defense"]["options"] if o["option"].startswith("REPLACE "))
         tags = {push["action_center"]["top"]["action"], push["defense"]["next_action"]["action"], replace["action"], push["defense"]["week"]["action"]}
         assert tags == {tag}, (urgency, tags)
+
+
+# --- waiver.championship_view.v1 (DESIGN C1–C2) ---------------------------------------------------------------------------------------
+
+def playoff_league(start, **settings):
+    return {"settings": {**LEAGUE["settings"], "playoff_week_start": start, **settings}}
+
+
+# The six-team bracket after round 2: roster 1 (you) beat roster 4 (m4) and roster 2 beat roster 3 (m3); the 3rd-place game m7 is from the losers.
+RESOLVED_BRACKET = [*BRACKET[:2], {**BRACKET[2], "t2": 3, "w": 2, "l": 3}, {**BRACKET[3], "t2": 4, "w": 1, "l": 4}, BRACKET[4], BRACKET[5],
+                    {"m": 7, "r": 3, "p": 3, "t1": None, "t2": None, "t1_from": {"l": 3}, "t2_from": {"l": 4}}]
+
+
+def test_c1_championship_week_view_restates_every_lineup_row_and_flex_is_facts_only():
+    decision, push = rollover_push(league=playoff_league(WEEK - 2), bracket=RESOLVED_BRACKET)
+    view = push["championship_view"]
+    assert (view["contract_id"], view["title"], view["championship"]) == ("waiver.championship_view.v1", "CHAMPIONSHIP VIEW", True)
+    assert [row["position"] for row in view["rows"]] == ["QB", "RB", "WR", "TE", "FLEX", "K", "DEF"]
+    flex = next(row for row in view["rows"] if row["position"] == "FLEX")
+    assert flex["facts_only"] is True and flex["best"].startswith("Facts only:") and "ADD" not in flex["best"] and "Ranks are positional" in flex["monitor"]
+    # Every row agrees with the Priority Moves: an executable move is named only where the shared decision has one.
+    executable = {move["position"] for move in decision["moves"] if move["decision"] in ("ADD", "ADD_DROP")}
+    assert {row["position"] for row in view["rows"] if " ADD " in f" {row['best']}"} == executable
+    html = _render_push(push)
+    assert "CHAMPIONSHIP VIEW" in html and 'data-facts-only="true"' in html
+
+
+def test_semifinal_week_is_titled_semifinal_and_regular_season_has_no_view():
+    _, semifinal = rollover_push(league=playoff_league(WEEK - 1))
+    assert semifinal["championship_view"]["title"] == "SEMIFINAL VIEW"
+    _, regular = rollover_push()
+    assert regular["championship_view"] is None and "SEMIFINAL VIEW" not in _render_push(regular)
+
+
+def test_c2_blocked_decision_has_no_championship_view_or_insurance():
+    blocked = decide([player("qb", "QB", "CIN", index=0)], [candidate("qb-free", "QB", "DEN")], slots=("QB",), pool_allowed=False,
+                     pool_blockers=["WAIVER_DUPLICATE_OWNERSHIP"])
+    push = build_playoff_push(decision=blocked, league=playoff_league(WEEK - 2), users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026,
+                              week=WEEK, schedule_rows=SCHEDULE, roster=[], candidates=[], roles={}, catalog={}, market={}, rankings={})
+    assert push["state"] == "BLOCKED" and "championship_view" not in push and "action_center" not in push
+
+
+def test_bracket_faab_is_shown_only_when_every_alive_team_balance_is_verified():
+    bracket = [{"m": 1, "r": 1, "t1": 1, "t2": 4}, {"m": 2, "r": 1, "t1": 2, "t2": 3}, {"m": 3, "r": 2, "p": 1, "t1": None, "t2": None}]
+    rosters = [{**row, "settings": {**row["settings"], "waiver_budget_used": 10 * row["roster_id"]}} for row in ROSTERS]
+    _, push = rollover_push(league=playoff_league(WEEK, waiver_budget=100), bracket=bracket, rosters=rosters)
+    faab = push["action_center"]["faab"]["bracket"]
+    assert faab["state"] == "VERIFIED" and sorted(row["remaining"] for row in faab["rows"]) == [60, 70, 80, 90]
+    assert "$" in faab["text"] and "bid" not in faab["text"].lower()
+    # One unverified balance (or an unresolved bracket slot) omits the line rather than guessing.
+    partial = [*rosters[:3], {**rosters[3], "settings": {key: value for key, value in rosters[3]["settings"].items() if key != "waiver_budget_used"}}, *rosters[4:]]
+    _, unverified = rollover_push(league=playoff_league(WEEK, waiver_budget=100), bracket=bracket, rosters=partial)
+    assert "bracket" not in unverified["action_center"]["faab"]
+    _, unresolved = rollover_push(league=playoff_league(WEEK - 1, waiver_budget=100), rosters=rosters)
+    assert "bracket" not in unresolved["action_center"]["faab"]
+
+
+def test_optional_qb_insurance_reaches_the_action_center_and_views_only_as_preliminary():
+    from tests.test_waiver_roster_decision import thin_qb
+    decision = thin_qb(final_week=WEEK + 1)
+    roster = [{"player_id": "qb", "player": "qb", "position": "QB", "team": "CIN", "is_starter": True, "lineup_slot": "QB", "lineup_index": 0}]
+    push = build_playoff_push(decision=decision, league=playoff_league(WEEK - 1), users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026,
+                              week=WEEK, schedule_rows=SCHEDULE, roster=roster, candidates=[], roles={}, catalog={}, market={}, rankings={})
+    center = push["action_center"]
+    items = [center["top"], *center["secondary"]]
+    insurance = [item for item in items if "CONDITIONAL INSURANCE" in item["text"]]
+    assert len(insurance) == 1 and insurance[0]["action"] == "OPTIONAL" and "no verified release available" in insurance[0]["text"]
+    qb_row = next(row for row in push["championship_view"]["rows"] if row["position"] == "QB")
+    assert "optional, PRELIMINARY" in qb_row["backup"] and "ADD" not in qb_row["best"]
+
+
+# --- REPAIR ROUND R1 ------------------------------------------------------------------------------------------------------------------
+
+# Sleeper's real 10-team winners bracket (qa-work/champ-w17/integrity/winners_bracket.json): round 2 (Week 16) title-path games m3/m4 carry
+# no "p"; round 3 (Week 17) is the championship m6 (p=1, from the m3/m4 winners) and the 3rd-place game m7 (p=3, from the losers).
+REAL_BRACKET = [{"m": 1, "r": 1, "l": 4, "w": 10, "t1": 10, "t2": 4}, {"m": 2, "r": 1, "l": 9, "w": 7, "t1": 9, "t2": 7},
+                {"m": 3, "r": 2, "l": None, "w": None, "t1": 8, "t2": 10, "t2_from": {"w": 1}},
+                {"m": 4, "r": 2, "l": None, "w": None, "t1": 1, "t2": 7, "t2_from": {"w": 2}},
+                {"p": 5, "m": 5, "r": 2, "l": None, "w": None, "t1": 4, "t2": 9, "t2_from": {"l": 2}, "t1_from": {"l": 1}},
+                {"p": 1, "m": 6, "r": 3, "l": None, "w": None, "t1": None, "t2": None, "t2_from": {"w": 4}, "t1_from": {"w": 3}},
+                {"p": 3, "m": 7, "r": 3, "l": None, "w": None, "t1": None, "t2": None, "t2_from": {"l": 4}, "t1_from": {"l": 3}}]
+REAL_SETTINGS = {"playoff_week_start": 15, "playoff_round_type": 0, "waiver_budget": 100}
+REAL_ROSTERS = [{"roster_id": rid, "settings": {"waiver_budget_used": used}} for rid, used in ((1, 61), (7, 3), (8, 50), (10, 20), (4, 0), (9, 0))]
+REAL_STANDINGS = [{"roster_id": rid, "team": f"Team {rid}"} for rid in (1, 4, 7, 8, 9, 10)]
+
+
+def resolved_real_bracket(m3=(10, 8), m4=(1, 7)):
+    games = {3: m3, 4: m4}
+    return [{**match, "w": games[match["m"]][0], "l": games[match["m"]][1]} if match["m"] in games else match for match in REAL_BRACKET]
+
+
+def test_r1_bracket_faab_covers_the_semifinal_and_both_final_round_games_of_the_real_bracket():
+    semi = _bracket_faab(REAL_BRACKET, REAL_ROSTERS, REAL_STANDINGS, REAL_SETTINGS, 16, owner_id=1)
+    assert semi["state"] == "VERIFIED" and semi["game"] == "ALIVE" and semi["opponent"]["roster_id"] == 7
+    assert semi["opponent_text"] == "Your playoff opponent Team 7 has $97 FAAB remaining (Sleeper)."
+    final = _bracket_faab(resolved_real_bracket(), REAL_ROSTERS, REAL_STANDINGS, REAL_SETTINGS, 17, owner_id=1)
+    assert final["state"] == "VERIFIED" and final["game"] == "CHAMPIONSHIP" and final["opponent"]["roster_id"] == 10
+    assert "Championship — " in final["text"] and "3rd place — " in final["text"]
+    third = _bracket_faab(resolved_real_bracket(m4=(7, 1)), REAL_ROSTERS, REAL_STANDINGS, REAL_SETTINGS, 17, owner_id=1)
+    assert third["game"] == "3RD_PLACE" and third["opponent"]["roster_id"] == 8
+    # Week 17 before Sleeper records the semifinal results: a disclosure, never a guess.
+    unresolved = _bracket_faab(REAL_BRACKET, REAL_ROSTERS, REAL_STANDINGS, REAL_SETTINGS, 17, owner_id=1)
+    assert unresolved["state"] == "UNRESOLVED" and unresolved["text"].startswith("Bracket FAAB not shown")
+
+
+def test_r1_view_title_follows_the_owner_bracket_game():
+    assert _bracket_game(resolved_real_bracket(), REAL_SETTINGS, 17, 1) == "CHAMPIONSHIP"
+    assert _bracket_game(resolved_real_bracket(m4=(7, 1)), REAL_SETTINGS, 17, 1) == "3RD_PLACE"
+    assert _bracket_game(REAL_BRACKET, REAL_SETTINGS, 17, 1) is None
+    _, third = rollover_push(league=playoff_league(WEEK - 2), bracket=[*BRACKET[:2], {**BRACKET[2], "t2": 3, "w": 3, "l": 2},
+                                                                         {**BRACKET[3], "t2": 4, "w": 4, "l": 1}, BRACKET[4], BRACKET[5],
+                                                                         {"m": 7, "r": 3, "p": 3, "t1": None, "t2": None, "t1_from": {"l": 3}, "t2_from": {"l": 4}}])
+    assert third["championship_view"]["title"] == "3RD-PLACE GAME VIEW" and third["championship_view"]["championship"] is False
+    _, unknown = rollover_push(league=playoff_league(WEEK - 2))
+    assert unknown["championship_view"]["title"] == "FINAL-WEEK VIEW" and "not verified" in unknown["championship_view"]["note"]
+    assert "bracket" not in unknown["action_center"]["faab"]
+
+
+def test_r1_view_rows_restate_the_shared_watchlist_and_hold_reason():
+    from tests.test_waiver_roster_decision import thin_qb
+    decision = thin_qb(final_week=WEEK + 1)
+    push = build_playoff_push(decision=decision, league=playoff_league(WEEK - 1), users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026,
+                              week=WEEK, schedule_rows=SCHEDULE, roster=[], candidates=[], roles={}, catalog={}, market={}, rankings={})
+    view = push["championship_view"]
+    watch = decision["watchlist"]
+    view_monitor = [text for row in view["rows"] for text in row.get("monitor_items") or []]
+    assert view_monitor and sorted(view_monitor) == sorted(entry["text"] for entry in watch["monitor"] if entry["position"] in ("QB", "RB", "WR", "TE", "K", "DEF"))
+    plan = __import__("services.waiver_roster_decision", fromlist=["build_manager_plan"]).build_manager_plan(decision)
+    assert sorted(plan["monitor_rows"]) == sorted(entry["text"] for entry in watch["monitor"])
+    view_protect = [line for row in view["rows"] for line in row.get("protect_items") or [] if not line.startswith("Locked")]
+    assert len(view_protect) == len([line for line in plan["protect"] if not line.startswith("Locked")])
+    holds = 0
+    for row in view["rows"]:
+        summary = (decision.get("positions") or {}).get(row["position"]) or {}
+        if summary.get("status") == "HOLD" and not any(move["position"] == row["position"] for move in decision["moves"]):
+            holds += 1
+            assert row["best"] == f"None — {str(summary['reason']).strip().rstrip('.')}."
+    assert holds
+    html = _render_push(push)
+    assert 'data-label="Best supported upgrade"' in html and 'data-label="Monitor"' in html
+
+
+def test_r1_insurance_is_trigger_first_everywhere_and_short_outside_the_plan():
+    from tests.test_waiver_roster_decision import thin_qb
+    decision = thin_qb(final_week=WEEK + 1)
+    roster = [{"player_id": "qb", "player": "qb", "position": "QB", "team": "CIN", "is_starter": True, "lineup_slot": "QB", "lineup_index": 0}]
+    push = build_playoff_push(decision=decision, league=playoff_league(WEEK - 1), users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026,
+                              week=WEEK, schedule_rows=SCHEDULE, roster=roster, candidates=[], roles={}, catalog={}, market={}, rankings={})
+    top = push["action_center"]["top"]["text"]
+    assert top.startswith("ONLY IF qb is ruled out before ") and "optional insurance" not in top
+    qb = next(row for row in push["championship_view"]["rows"] if row["position"] == "QB")
+    assert qb["backup"].startswith("QB insurance (conditional; optional, PRELIMINARY)")
+
+
+def test_r2_playoff_defense_card_lists_bench_releases_as_alternatives():
+    # O-R1-6: more than one bench release on the PLAYOFF DEFENSE TO WATCH card is a choice of one, never cumulative.
+    roster = [player("CIN", "DEF", "CIN", index=0), player("DAL", "DEF", "DAL", starter=False)]
+    ranks = {"CIN": rank("DEF", 20), "PIT": rank("DEF", 2), "NO": rank("DEF", 30), "DAL": rank("DEF", 25)}
+    rest = {"CIN": ros("DEF", 12), "PIT": ros("DEF", 6), "NO": ros("DEF", 3), "DAL": ros("DEF", 5)}
+    decision = decide(roster, [candidate("PIT", "DEF", "PIT"), candidate("NO", "DEF", "NO")], slots=("DEF",), this_week=ranks, rest_of_season=rest)
+    decision["drop_candidates"] = {"players": [
+        {"player_id": "CIN", "player": "CIN", "position": "DEF", "state": "VERIFIED_DROP"},
+        {"player_id": "wr-out", "player": "Out WR", "position": "WR", "state": "RELEASABLE"},
+        {"player_id": "DAL", "player": "DAL", "position": "DEF", "state": "RELEASABLE"}]}
+    push = build_playoff_push(decision=decision, league=LEAGUE, users=USERS, rosters=ROSTERS, matchups=MATCHUPS, bracket=BRACKET, season=2026, week=WEEK,
+                              schedule_rows=SCHEDULE, roster=roster, candidates=[facts("PIT", "DEF", "PIT"), facts("NO", "DEF", "NO")], roles={}, catalog={},
+                              market={}, rankings={"horizons": {"this_week": {"state": "AVAILABLE", "max_age_seconds": 172800, "ranks": ranks}}})
+    watch = next(option for option in push["defense"]["options"] if option["option"] == "PLAYOFF DEFENSE TO WATCH")
+    assert watch["safe_drop"] == "Bench release possible (alternatives — choose one, not cumulative): Out WR (WR), DAL (DEF)."
+
+
+def test_r2_insurance_text_never_renders_an_empty_release_list():
+    # Guardian N1: options exist but none is SAFE -> the no-release wording, never "ONE of  —".
+    from services.waiver_playoff_push import _insurance_text
+    item = {"state": "AVAILABLE_WITH_RELEASE", "trigger": "ONLY IF qb is ruled out before Sun: add QB2.", "label": "LATE-SWAP COVER",
+            "candidates": [{"player": "QB2", "team": "DEN", "kickoff_text": "Sun 1:00 PM PST"}], "options_label": "alternatives — choose one, not cumulative",
+            "options": [{"player": "WR9", "position": "WR", "safety": {"state": "UNSAFE"}}]}
+    text = _insurance_text(item)
+    assert "ONE of  —" not in text and "Release: no verified release available." in text
+    item["options"].append({"player": "DEF9", "position": "DEF", "safety": {"state": "SAFE"}})
+    assert "Release (only then): ONE of DEF9 (DEF) — alternatives — choose one, not cumulative." in _insurance_text(item)

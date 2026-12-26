@@ -4129,7 +4129,7 @@ def test_route_keeps_a_close_te_call_as_monitor_when_no_position_has_a_safe_surp
     assert (move["decision"], move["drop"], move["drop_blocker"]) == ("MONITOR", None, "ROS_EDGE_NOT_MATERIAL")
     assert "A release at a different position was checked: Fifth WR (WR) — WR depth would fall to 3, below the supported target of 4." in move["monitor_detail"]
     top = html[html.index('id="waiver-plan"'):html.index('id="waiver-verdict"')]
-    assert "MONITOR Chig Okonkwo — no move is supported yet" in top and "Players to consider dropping:</strong> none" in top
+    assert "MONITOR Chig Okonkwo — no move is supported yet" in top and "If you need a roster spot (not a recommendation to drop):</strong> none" in top
 
 
 TE_NEED_SCENARIOS = {
@@ -4369,7 +4369,8 @@ def test_trust_panel_roster_fit_names_the_priority_move_instead_of_speculative_d
 def test_backup_wording_never_claims_no_ranked_backup_exists():
     from jinja2 import Environment
     source = (Path(__file__).resolve().parents[1] / "templates" / "waivers.html").read_text()
-    assert "<dt>Backup claim (if #1 fails)</dt>" in source and "<dt>Best alternative</dt>" not in source
+    # R1 (UX B5): the backup-claim row is renamed "If the #1 claim fails" and sits under "Why this move".
+    assert "<dt>If the #1 claim fails</dt>" in source and "<dt>Best alternative</dt>" not in source
     start = source.index("{% set backup_count = namespace(value=0) %}")
     snippet = Environment().from_string(source[start:source.index("</p>", start) + 4])
     moves = [{"position": "DEF", "drop": {"player": "Los Angeles Chargers"}, "over": {"player": "Los Angeles Chargers"}, "fallbacks": []}]
